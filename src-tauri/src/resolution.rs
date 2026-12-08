@@ -100,7 +100,7 @@ pub fn apply(db: &mut Connection, id: i64, choice: Choice) -> Result<Resolution,
     ) {
         return Err("This note has newer local edits. Refresh from Nextcloud to capture a new comparison before resolving.".into());
     }
-    let remote: RemoteNote =
+    let mut remote: RemoteNote =
         serde_json::from_str(&server_json).map_err(|_| "Invalid server snapshot.".to_string())?;
     let base: RemoteNote =
         serde_json::from_str(&base_json).map_err(|_| "Invalid baseline snapshot.".to_string())?;
@@ -134,9 +134,12 @@ pub fn apply(db: &mut Connection, id: i64, choice: Choice) -> Result<Resolution,
             copy_id = Some(tx.last_insert_rowid());
         }
     }
+    remote.readonly = baseline.readonly.or(remote.readonly);
+    let snapshot =
+        serde_json::to_string(&remote).map_err(|_| "Could not save the server snapshot.")?;
     tx.execute(
         "UPDATE imported_notes SET original_snapshot=?1 WHERE local_id=?2",
-        (&server_json, local_id),
+        (&snapshot, local_id),
     )
     .map_err(|_| "Could not update the baseline. Nothing was changed.".to_string())?;
     tx.execute(

@@ -8,24 +8,24 @@ built with Rust, Tauri, React, TypeScript, and SQLite.
 I got frustrated with existing apps that either didn't fit my use case or had
 features I didn't need or want. So I made my own.
 
-**Status: alpha (0.1.1).** Working features are being developed and tested in
-small steps. Keep backups of important notes. Synchronization is manual, not
-an automatic background service.
+**Status: alpha (0.1.4).** Keep backups of important notes. Automatic sync is
+opt-in and runs while RustyNotes is open.
 
 ## What works today
 
 - Offline note creation, editing, and persistence across restarts.
 - Plain Markdown editing with formatting controls, including links and lists.
-- Read-only Markdown preview with headings, tables, code blocks, and task lists.
+- Live formatted Markdown alongside the source editor, plus a full Preview with clickable links and on-demand HTTPS images.
 - Search, categories, and favorites.
 - A **Local changes** sidebar filter for local-only notes, edits, conflicts, and uncertain or unknown sync status.
 - Light and dark themes with a remembered top-toolbar toggle.
 - Markdown file import and export using native file dialogs.
-- Local Trash with confirmation and restore; it does not delete server notes.
+- Local Trash with restore and individually confirmed Nextcloud deletions.
 - Verified local database backups, read-only preview, and explicitly confirmed restore with a safety backup.
 - Nextcloud Login Flow v2 and the official Nextcloud Notes API.
 - Read-only connection checks, initial import, and download-only Refresh.
-- Manual two-way sync for notes already linked to the authorized Nextcloud account.
+- Manual and optional automatic two-way sync for linked notes, with opt-in bulk creation during manual Sync.
+- Saved Nextcloud server reuse, sign-out, and local enforcement of read-only notes.
 - Explicit upload of one selected note, including creation of a new server note.
 - Saved conflict comparisons with keep-local, use-saved-server, and keep-both choices.
 - Per-note sync status and recovery tools for uncertain new-note uploads.
@@ -35,16 +35,14 @@ folder of `.md` files. Use Markdown export when you want a standalone file.
 
 ## Markdown preview
 
-Use **Preview** above the editor to see formatted Markdown, then **Edit** to
-return to the original text. Switching modes does not alter the Markdown or
-upload it. New notes open in Edit mode.
+Use **Live preview** in Edit mode to see formatted Markdown beside the source
+as you type. **Preview** opens the rendered note on its own. It opens HTTP and
+HTTPS links in your default browser, and **Load image** requests that individual
+HTTPS image without sending a referrer. Live preview stays passive.
 
-Preview supports tables, task lists, and strikethrough as well as basic Markdown.
-RustyNotes uses `++underlined text++` for underline because standard Markdown has
-no underline syntax. The editor's table button inserts a two-column GFM table.
-Raw HTML is disabled, links are inactive, and images appear as labeled
-placeholders: preview does not fetch external content. Task checkboxes are
-read-only. Notes over 100,000 characters remain editable but cannot be previewed.
+Both views support tables, task lists, strikethrough, and RustyNotes’ `++text++`
+underline syntax. Raw HTML is disabled and task checkboxes are read-only.
+Notes over 100,000 characters remain editable in the source editor.
 
 ## Appearance
 
@@ -57,24 +55,34 @@ still follow the operating system's appearance.
 
 ## How Nextcloud synchronization works
 
-1. In **Settings**, save the final HTTPS address of your Nextcloud server.
-2. Choose **Authorize with Nextcloud** and complete authorization in your browser.
-   Enter your normal password on the Nextcloud page, not in RustyNotes.
-3. Run **Check Notes connection**, then **Import server notes (download only)**.
-4. Choose **Sync with Nextcloud…** and then **Sync now** to download server
-   changes and send eligible local edits to linked notes. **Refresh** is download-only.
-5. To create a Nextcloud copy of a local-only note, choose **Upload selected note…**
-   and confirm the upload.
+1. Save your Nextcloud HTTPS address in **Settings**. RustyNotes reuses its
+   saved login when you select and save a previously used server. Use **Authorize
+   with Nextcloud** to set up a login through your browser.
+2. Run **Check Notes connection** and **Import server notes (download only)**,
+   or choose **Sync with Nextcloud…** to sync immediately.
+3. Use **Sync now** to download changes and send eligible edits to linked notes.
+   Select **Upload all unlinked local notes to this account** to include new local
+   notes. **Upload selected note…** remains available for one note at a time.
+4. To sync a local deletion, open **Trash**, choose **Sync deletion…** for the
+   note, and confirm. The local copy remains restorable. RustyNotes checks the
+   saved server version first. The Notes delete endpoint can still accept a
+   concurrent edit between the check and deletion.
 
-Import skips previously imported notes. Refresh updates unchanged local copies,
-preserves local edits, and saves a comparison when both sides changed differently.
-Resolving a conflict is a local action; it does not automatically upload anything.
+Enable automatic sync in Settings for the current Nextcloud account. It attempts
+a sync at startup and then about every three minutes when the app is visible
+and the editor is idle. It sends linked edits. Bulk creation and outbound
+deletions require the actions described above. **Sign out** clears this device’s
+saved login for the selected server and turns off automatic sync for that account.
+Local notes and sync history remain available.
 
-Sync runs on demand and checks the latest server version before each upload.
-If both copies changed, open **Saved conflicts** to review them. If the upload
-time limit is reached, run Sync again to continue with the remaining edits. Local Trash
-stays on this computer, and notes missing from the server are retained locally.
-If a new-note upload outcome is uncertain, check Nextcloud and use **Recover uploads…**.
+Sync moves unchanged local copies of notes deleted on Nextcloud to local Trash.
+Local copies with unsent edits or unresolved conflicts are kept in the editor.
+**Refresh** downloads changes and keeps all copies of missing server notes in
+place. Nextcloud read-only notes remain viewable and exportable.
+
+If both copies changed, review **Saved conflicts**. If the upload time limit is
+reached, run Sync again to continue. If a new-note upload is uncertain, check
+Nextcloud and open **Recover uploads…**.
 
 The server needs the Nextcloud Notes app. Existing-note uploads require advertised
 Notes API 1.2 or newer and a usable strong ETag (a server version marker).
@@ -104,7 +112,7 @@ With Python 3 installed, run this from a downloaded or cloned RustyNotes source
 folder, as your normal user (no `sudo`):
 
 ```bash
-python3 scripts/install-linux-launcher.py "$HOME/Applications/RustyNotes_0.1.1_amd64.AppImage"
+python3 scripts/install-linux-launcher.py "$HOME/Applications/RustyNotes_0.1.4_amd64.AppImage"
 ```
 
 Use the path to your own trusted RustyNotes AppImage. The script installs the
@@ -251,7 +259,7 @@ Use **Open data folder** in the backup-and-restore dialog to find them in Finder
 or your Linux file manager without navigating hidden folders. Do not move or edit
 the live `rustynotes.db` file.
 They can be previewed and restored through the same workflow. After restoring, review
-your server address and Refresh before uploading old local versions. Restore reloads
+your server address and Refresh before uploading old local versions. Restore disables automatic sync and reloads
 the editor from SQLite; if reloading fails, editing is paused until you reload.
 
 For a manual backup instead, fully quit RustyNotes and copy its entire `RustyNotes`

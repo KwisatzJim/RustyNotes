@@ -38,7 +38,10 @@ test("production CSP permits Tauri IPC without remote web or websocket access", 
   assert.equal(production["base-uri"], "'none'");
   assert.equal(production["form-action"], "'none'");
   assert.equal(production["frame-ancestors"], "'none'");
-  assert.doesNotMatch(JSON.stringify(production), /https:|ws:|\*/);
+  assert.equal(production["img-src"], "'self' data: https:");
+  for (const [directive, value] of Object.entries(production)) {
+    if (directive !== "img-src") assert.doesNotMatch(value, /https:|ws:|\*/);
+  }
 });
 
 test("only development CSP permits Vite websocket reloads", () => {

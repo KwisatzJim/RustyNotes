@@ -51,10 +51,34 @@ fn write_url(connection: &Connection, input: &str) -> Result<String, String> {
     let normalized = normalize_server_url(input)?;
     initialize(connection).map_err(|_| "Could not initialize settings storage.".to_string())?;
     connection.execute(
-        "INSERT INTO settings (key, value) VALUES ('server_url', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        "INSERT INTO settings (key, value) VALUES ('server_url', ?1), ('recent_server:' || ?1, ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         [&normalized],
     ).map_err(|_| "Could not save the server address.".to_string())?;
     Ok(normalized)
+}
+
+#[tauri::command]
+pub fn list_recent_servers() -> Result<Vec<String>, String> {
+    let db = crate::db::open_database().map_err(|_| "Could not open settings.")?;
+    initialize(&db).map_err(|_| "Could not read server history.")?;
+    let mut query = db
+        .prepare(
+            "SELECT DISTINCT value FROM settings
+         WHERE key='server_url' OR key LIKE 'recent_server:%' ORDER BY value",
+        )
+        .map_err(|_| "Could not read server history.")?;
+    let rows = query
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|_| "Could not read server history.")?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map(|servers| {
+            servers
+                .into_iter()
+                .filter_map(|url| normalize_server_url(&url).ok())
+                .collect()
+        })
+        .map_err(|_| "Could not read server history.".into())
 }
 
 #[tauri::command]
@@ -76,6 +100,31 @@ pub(crate) fn persist_server_url(server_url: &str) -> Result<String, String> {
     let connection =
         crate::db::open_database().map_err(|_| "Could not open settings storage.".to_string())?;
     write_url(&connection, server_url)
+}
+
+fn auto_sync_key(server: &str, account: &str) -> String {
+    format!("auto_sync:{}", serde_json::json!([server, account]))
+}
+
+pub(crate) fn auto_sync_enabled(server: &str, account: &str) -> Result<bool, String> {
+    let db = crate::db::open_database().map_err(|_| "Could not open settings.")?;
+    initialize(&db).map_err(|_| "Could not open settings.")?;
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1 AND value='on')",
+        [auto_sync_key(server, account)],
+        |r| r.get(0),
+    )
+    .map_err(|_| "Could not read automatic sync settings.".into())
+}
+
+pub(crate) fn write_auto_sync(server: &str, account: &str, enabled: bool) -> Result<(), String> {
+    let db = crate::db::open_database().map_err(|_| "Could not open settings.")?;
+    initialize(&db).map_err(|_| "Could not open settings.")?;
+    db.execute(
+        "INSERT INTO settings(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (auto_sync_key(server, account), if enabled { "on" } else { "off" }),
+    ).map_err(|_| "Could not save automatic sync settings.")?;
+    Ok(())
 }
 
 #[cfg(test)]

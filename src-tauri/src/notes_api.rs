@@ -7,7 +7,7 @@ use url::Url;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMPORT_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct RemoteNote {
     pub id: i64,
     pub title: String,
@@ -155,9 +155,11 @@ pub async fn refresh_server_notes(
 
 #[tauri::command]
 pub async fn sync_server_notes(
+    include_new: bool,
+    automatic: bool,
     state: tauri::State<'_, crate::auth::LoginState>,
 ) -> Result<crate::refresh::SyncSummary, String> {
-    state.sync_notes().await
+    state.sync_notes(include_new, automatic).await
 }
 
 #[tauri::command]

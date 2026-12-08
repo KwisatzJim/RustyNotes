@@ -58,26 +58,7 @@ impl LoginState {
                 check.status().as_u16()
             ));
         }
-        let (server, account) = (credentials.server.clone(), credentials.login_name.clone());
-        let note = tokio::task::spawn_blocking(move || {
-            let mut db = crate::db::open_database()
-                .map_err(|_| "Could not open local storage.".to_string())?;
-            crate::create_remote::begin(&mut db, &server, &account, id)
-        })
-        .await
-        .map_err(|_| "Could not prepare new-note upload.".to_string())??;
-        let remote = crate::create_remote::send(
-            client,
-            &credentials.server,
-            &credentials.login_name,
-            &credentials.app_password,
-            &note,
-        )
-        .await?;
-        tokio::task::spawn_blocking(move || {
-            let mut db=crate::db::open_database().map_err(|_| "Server creation succeeded but local confirmation failed. Check Nextcloud and refresh; do not create another copy.".to_string())?;
-            crate::create_remote::finish(&mut db,&credentials.server,&credentials.login_name,&note,&remote)
-        }).await.map_err(|_| "Local confirmation failed. Check Nextcloud and refresh before further uploads.".to_string())?
+        create_linked_note(client, &credentials, id).await
     }
 
     pub(crate) async fn upload_note(&self, id: i64) -> Result<(), String> {
@@ -95,16 +76,22 @@ impl LoginState {
     }
 
     pub(crate) async fn refresh_notes(&self) -> Result<crate::refresh::RefreshSummary, String> {
-        Ok(self.run_notes_refresh(false).await?.refresh)
+        Ok(self.run_notes_refresh(None, false).await?.refresh)
     }
 
-    pub(crate) async fn sync_notes(&self) -> Result<crate::refresh::SyncSummary, String> {
-        self.run_notes_refresh(true).await
+    pub(crate) async fn sync_notes(
+        &self,
+        include_new: bool,
+        automatic: bool,
+    ) -> Result<crate::refresh::SyncSummary, String> {
+        self.run_notes_refresh(Some(include_new && !automatic), automatic)
+            .await
     }
 
     async fn run_notes_refresh(
         &self,
-        upload_changes: bool,
+        include_new: Option<bool>,
+        automatic: bool,
     ) -> Result<crate::refresh::SyncSummary, String> {
         // Hold the same lock through download and upload so the account cannot change.
         let guard = self.0.lock().await;
@@ -117,6 +104,11 @@ impl LoginState {
             .await
             .map_err(|_| "Could not read credential storage.".to_string())??
             .ok_or("No saved credentials. Please authorize first.")?;
+        if automatic
+            && !crate::settings::auto_sync_enabled(&credentials.server, &credentials.login_name)?
+        {
+            return Err("Automatic sync is disabled for this account.".into());
+        }
         let client = client()?;
         let notes = tokio::time::timeout(
             Duration::from_secs(120),
@@ -133,7 +125,11 @@ impl LoginState {
         let mut refresh = tokio::task::spawn_blocking(move || {
             let mut connection = crate::db::open_database()
                 .map_err(|_| "Could not open local storage for refresh.".to_string())?;
-            crate::refresh::store_refresh(&mut connection, &server, &account, &notes)
+            if include_new.is_some() {
+                crate::refresh::store_sync(&mut connection, &server, &account, &notes)
+            } else {
+                crate::refresh::store_refresh(&mut connection, &server, &account, &notes)
+            }
         })
         .await
         .map_err(|_| {
@@ -144,19 +140,37 @@ impl LoginState {
             refresh,
             ..Default::default()
         };
-        if upload_changes {
+        if let Some(include_new) = include_new {
+            let new_notes = if include_new {
+                tokio::task::spawn_blocking(crate::create_remote::list_new)
+                    .await
+                    .map_err(|_| "Could not list new local notes.")??
+            } else {
+                Vec::new()
+            };
             let deadline = Instant::now() + Duration::from_secs(60);
-            for (index, candidate) in candidates.iter().enumerate() {
+            let pending_count = candidates.len() + new_notes.len();
+            let pending = candidates
+                .into_iter()
+                .map(|note| (note, false))
+                .chain(new_notes.into_iter().map(|note| (note, true)));
+            for (index, (candidate, create)) in pending.enumerate() {
                 // Finish the current write before stopping so its outcome can be recorded.
                 if Instant::now() >= deadline {
-                    summary.uploads_deferred = candidates.len() - index;
+                    summary.uploads_deferred = pending_count - index;
                     break;
                 }
-                match upload_linked_note(client.clone(), &credentials, candidate.id).await {
+                let result = if create {
+                    create_linked_note(client.clone(), &credentials, candidate.id).await
+                } else {
+                    upload_linked_note(client.clone(), &credentials, candidate.id).await
+                };
+                match result {
+                    Ok(()) if create => summary.created += 1,
                     Ok(()) => summary.uploaded += 1,
                     Err(message) => summary.upload_issues.push(crate::refresh::UploadIssue {
                         id: candidate.id,
-                        title: candidate.title.clone(),
+                        title: candidate.title,
                         message,
                     }),
                 }
@@ -289,6 +303,144 @@ struct Credentials {
     server: String,
     login_name: String,
     app_password: String,
+}
+
+async fn create_linked_note(
+    client: Client,
+    credentials: &Credentials,
+    id: i64,
+) -> Result<(), String> {
+    let (server, account) = (credentials.server.clone(), credentials.login_name.clone());
+    let note = tokio::task::spawn_blocking(move || {
+        let mut db =
+            crate::db::open_database().map_err(|_| "Could not open local storage.".to_string())?;
+        crate::create_remote::begin(&mut db, &server, &account, id)
+    })
+    .await
+    .map_err(|_| "Could not prepare new-note upload.".to_string())??;
+    let remote = crate::create_remote::send(
+        client,
+        &credentials.server,
+        &credentials.login_name,
+        &credentials.app_password,
+        &note,
+    )
+    .await?;
+    let (server, account) = (credentials.server.clone(), credentials.login_name.clone());
+    tokio::task::spawn_blocking(move || {
+            let mut db=crate::db::open_database().map_err(|_| "Server creation succeeded but local confirmation failed. Check Nextcloud and refresh; do not create another copy.".to_string())?;
+            crate::create_remote::finish(&mut db,&server,&account,&note,&remote)
+        }).await.map_err(|_| "Local confirmation failed. Check Nextcloud and refresh before further uploads.".to_string())?
+}
+
+#[tauri::command]
+pub async fn get_auto_sync(state: tauri::State<'_, LoginState>) -> Result<bool, String> {
+    let guard = state.0.lock().await;
+    if guard.is_some() {
+        return Ok(false);
+    }
+    let Some(server) = crate::settings::get_server_url()? else {
+        return Ok(false);
+    };
+    tokio::task::spawn_blocking(move || {
+        let Some(credentials) = load_credentials(&server)? else {
+            return Ok(false);
+        };
+        crate::settings::auto_sync_enabled(&server, &credentials.login_name)
+    })
+    .await
+    .map_err(|_| "Could not read automatic sync settings.")?
+}
+
+#[tauri::command]
+pub async fn set_auto_sync(
+    enabled: bool,
+    state: tauri::State<'_, LoginState>,
+) -> Result<(), String> {
+    let guard = state.0.lock().await;
+    if guard.is_some() {
+        return Err("Finish or cancel login before changing automatic sync.".into());
+    }
+    let server = crate::settings::get_server_url()?.ok_or("No Nextcloud server is selected.")?;
+    tokio::task::spawn_blocking(move || {
+        let credentials = load_credentials(&server)?.ok_or("Please authorize first.")?;
+        crate::settings::write_auto_sync(&server, &credentials.login_name, enabled)
+    })
+    .await
+    .map_err(|_| "Could not save automatic sync settings.")?
+}
+
+#[tauri::command]
+pub async fn sign_out(state: tauri::State<'_, LoginState>) -> Result<(), String> {
+    let mut guard = state.0.lock().await;
+    let server = crate::settings::get_server_url()?.ok_or("No Nextcloud server is selected.")?;
+    tokio::task::spawn_blocking(move || {
+        if let Some(credentials) = load_credentials(&server)? {
+            crate::settings::write_auto_sync(&server, &credentials.login_name, false)?;
+        }
+        delete_credentials(&server)
+    })
+    .await
+    .map_err(|_| "Could not access credential storage.")??;
+    *guard = None;
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn delete_credentials(server: &str) -> Result<(), String> {
+    match credential_entry(server)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err("Could not remove the saved Nextcloud login from secure storage.".into()),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn delete_credentials(_: &str) -> Result<(), String> {
+    Err("Secure login storage is currently implemented only for macOS and Linux.".into())
+}
+
+#[tauri::command]
+pub async fn sync_trashed_deletion(
+    id: i64,
+    confirmed: bool,
+    state: tauri::State<'_, LoginState>,
+) -> Result<(), String> {
+    if !confirmed {
+        return Err("Confirm the deletion for this note first.".into());
+    }
+    let guard = state.0.lock().await;
+    if guard.is_some() {
+        return Err("Finish or cancel login before syncing a deletion.".into());
+    }
+    let server =
+        crate::settings::get_server_url()?.ok_or("Save and authorize your server first.")?;
+    let credentials = tokio::task::spawn_blocking(move || load_credentials(&server))
+        .await
+        .map_err(|_| "Could not read credential storage.")??
+        .ok_or("Please authorize first.")?;
+    let (server, account) = (credentials.server.clone(), credentials.login_name.clone());
+    let baseline =
+        tokio::task::spawn_blocking(move || crate::trash::deletion_baseline(id, &server, &account))
+            .await
+            .map_err(|_| "Could not check the trashed note.")??;
+    crate::upload::delete_trashed(
+        client()?,
+        &credentials.server,
+        &credentials.login_name,
+        &credentials.app_password,
+        &baseline,
+    )
+    .await?;
+    tokio::task::spawn_blocking(move || {
+        crate::trash::finish_deletion(
+            id,
+            &credentials.server,
+            &credentials.login_name,
+            baseline.id,
+        )
+    })
+    .await
+    .map_err(|_| "Could not confirm the deletion locally. Your copy is in Trash.")?
 }
 
 async fn upload_linked_note(

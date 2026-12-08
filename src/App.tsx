@@ -29,6 +29,7 @@ interface Note {
   category: string;
   favorite: boolean;
   modified_at: number;
+  read_only?: boolean;
 }
 
 function App() {
@@ -44,6 +45,17 @@ function App() {
   }
   const [backupOpen, setBackupOpen] = useState(false);
   const [refreshOpen, setRefreshOpen] = useState(false);
+  const [autoSync, setAutoSync] = useState(false);
+  const [autoSyncBusy, setAutoSyncBusy] = useState(false);
+  const [autoSyncMessage, setAutoSyncMessage] = useState("");
+  useEffect(() => {
+    if (settingsOpen || backupOpen) return;
+    let active = true;
+    void invoke<boolean>("get_auto_sync")
+      .then(enabled => { if (active) setAutoSync(enabled); })
+      .catch(() => { if (active) setAutoSync(false); });
+    return () => { active = false; };
+  }, [settingsOpen, backupOpen]);
   const [syncOpen, setSyncOpen] = useState(false);
   const [conflictsOpen, setConflictsOpen] = useState(false);
   const [uploadTarget, setUploadTarget] = useState<{ id: number; title: string } | null>(null);
@@ -98,6 +110,7 @@ function App() {
 
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const [previewMode, setPreviewMode] = useState(false);
+  const [livePreview, setLivePreview] = useState(false);
   const editorPosition = useRef<{ id: number; start: number; end: number; scroll: number } | null>(null);
   const focusEditor = useRef(false);
   function changeEditorMode(preview: boolean) {
@@ -135,7 +148,7 @@ function App() {
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
       if (!(event.metaKey || event.ctrlKey) || event.altKey || event.repeat) return;
-      if (document.querySelector("dialog[open]")) return;
+      if (document.querySelector("dialog[open]") || autoSyncBusy) return;
       const key = event.key.toLowerCase();
       if (key === "f") {
         event.preventDefault();
@@ -147,7 +160,7 @@ function App() {
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [reloadRequired, trashBusy]);
+  }, [reloadRequired, trashBusy, autoSyncBusy]);
 
   async function loadNotes() {
     try {
@@ -181,11 +194,44 @@ function App() {
     return updateFromServer(() => invoke<RefreshSummary>("refresh_server_notes"));
   }
 
-  function syncWithServer() {
-    return updateFromServer(() => invoke<SyncSummary>("sync_server_notes"));
+  function syncWithServer(includeNew: boolean, automatic = false) {
+    return updateFromServer(() => invoke<SyncSummary>("sync_server_notes", { includeNew, automatic }), automatic);
   }
 
-  async function updateFromServer<T>(operation: () => Promise<T>): Promise<T> {
+  const automaticSyncTick = useRef<() => void>(() => {});
+  const automaticSyncRunning = useRef(false);
+  automaticSyncTick.current = () => {
+    const focused = document.activeElement;
+    if (automaticSyncRunning.current || pendingSaves || failedSaves.current.size || reloadRequired || trashBusy ||
+        document.hidden || !navigator.onLine || document.querySelector("dialog[open]") ||
+        focused?.matches("input, textarea, [contenteditable=true]")) return;
+    automaticSyncRunning.current = true;
+    setAutoSyncBusy(true);
+    setAutoSyncMessage("Syncing with Nextcloud…");
+    void syncWithServer(false, true).then(summary => {
+      const issues = summary.upload_issues.length + summary.refresh.conflicts + summary.refresh.read_only_edits;
+      setAutoSyncMessage(issues || summary.uploads_deferred
+        ? "Automatic sync needs attention. Open Sync with Nextcloud or Saved conflicts to review."
+        : "Automatic sync finished.");
+    }).catch(() => {
+      setAutoSyncMessage("Automatic sync could not finish. Open Sync with Nextcloud for details.");
+    }).finally(() => {
+      automaticSyncRunning.current = false;
+      setAutoSyncBusy(false);
+    });
+  };
+  useEffect(() => {
+    if (!autoSync) return;
+    let nextRun = Date.now() + 3000;
+    const timer = window.setInterval(() => {
+      if (Date.now() < nextRun) return;
+      automaticSyncTick.current();
+      if (automaticSyncRunning.current) nextRun = Date.now() + 180_000;
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [autoSync]);
+
+  async function updateFromServer<T>(operation: () => Promise<T>, automatic = false): Promise<T> {
     return enqueueSave(async () => {
       if (failedSaves.current.size > 0 || reloadRequired) {
         throw "Close this dialog and retry failed saves or reload local notes before continuing.";
@@ -196,9 +242,11 @@ function App() {
         const storedNotes = await invoke<Note[]>("get_notes");
         // The modal and save queue keep this replacement from racing with local edits.
         replaceSavedNotes(storedNotes);
-        setSelectedNoteId((current) => current ?? storedNotes[0]?.id ?? null);
-        setSearch("");
-        setSelectedCategory({ kind: "all" });
+        setSelectedNoteId(current => storedNotes.some(note => note.id === current) ? current : storedNotes[0]?.id ?? null);
+        if (!automatic) {
+          setSearch("");
+          setSelectedCategory({ kind: "all" });
+        }
         setConflicts(await invoke<ConflictSummary[]>("list_refresh_conflicts"));
         return summary;
       } catch (error) {
@@ -443,7 +491,7 @@ function App() {
     field: "title" | "content" | "category",
     value: string,
   ) {
-    if (!selectedNote) return;
+    if (automaticSyncRunning.current || !selectedNote || selectedNote.read_only) return;
 
     if (field === "content") setPendingLink(null);
     void saveNote({ ...selectedNote, [field]: value });
@@ -458,7 +506,7 @@ function App() {
   }
 
   function toggleFavorite() {
-    if (!selectedNote) return;
+    if (automaticSyncRunning.current || !selectedNote || selectedNote.read_only) return;
 
     const updatedFavorite = !selectedNote.favorite;
 
@@ -477,11 +525,12 @@ function App() {
   }
 
   async function saveCurrentNote() {
-    if (!selectedNote) return;
+    if (automaticSyncRunning.current || !selectedNote || selectedNote.read_only) return;
     await saveNote(selectedNote);
   }
 
   async function createNote() {
+    if (automaticSyncRunning.current) return;
     try {
       const newNote = await invoke<Note>("create_note", {
         title: "Untitled Note",
@@ -502,7 +551,7 @@ function App() {
   }
 
   async function deleteNote() {
-    if (!selectedNote) return;
+    if (automaticSyncRunning.current || !selectedNote || selectedNote.read_only) return;
     if (deleteConfirmation !== selectedNote.id) return;
     if (trashLocked.current) return;
     trashLocked.current = true;
@@ -560,7 +609,7 @@ function App() {
 
   return (
     <div className="app">
-      <header className="topbar" inert={trashBusy}>
+      <header className="topbar" inert={trashBusy || autoSyncBusy}>
         <div className="topbar-row">
           <div className="brand">
             <div className="brand-mark">R</div>
@@ -570,7 +619,7 @@ function App() {
           <div className="topbar-actions" role="group" aria-label="Nextcloud synchronization">
             <button disabled={reloadRequired || syncOpen} onClick={() => setSyncOpen(true)}>Sync with Nextcloud…</button>
             <button disabled={reloadRequired || refreshOpen} title="Refresh from Nextcloud (download only)" onClick={() => setRefreshOpen(true)}>↻ Refresh</button>
-            <button disabled={!selectedNote || reloadRequired} onClick={() => { if (selectedNote) setUploadTarget({ id: selectedNote.id, title: selectedNote.title }); }}>Upload selected note…</button>
+            <button disabled={!selectedNote || selectedNote.read_only || reloadRequired} onClick={() => { if (selectedNote) setUploadTarget({ id: selectedNote.id, title: selectedNote.title }); }}>Upload selected note…</button>
             <button onClick={() => setConflictsOpen(true)}>Saved conflicts{unresolvedConflicts > 0 ? ` (${unresolvedConflicts})` : ""}</button>
             <button disabled={reloadRequired} onClick={() => setRecoveryOpen(true)}>Recover uploads…</button>
           </div>
@@ -609,7 +658,7 @@ function App() {
         </div>
       </header>
       {aboutOpen && <About onClose={() => setAboutOpen(false)} />}
-      {settingsOpen && <Settings onClose={() => setSettingsOpen(false)} onImported={refreshImportedNotes} onRefresh={refreshFromServer} />}
+      {settingsOpen && <Settings onClose={() => setSettingsOpen(false)} onImported={refreshImportedNotes} onRefresh={refreshFromServer} autoSync={autoSync} onAutoSync={setAutoSync} />}
       {refreshOpen && <Refresh onClose={() => setRefreshOpen(false)} onRefresh={refreshFromServer} />}
       {syncOpen && <Sync onClose={() => setSyncOpen(false)} onSync={syncWithServer} />}
       {exportTarget && <Export title={exportTarget.title} onClose={() => setExportTarget(null)} onExport={() => exportNote(exportTarget.id)} />}
@@ -621,8 +670,9 @@ function App() {
       {uploadTarget && <Upload id={uploadTarget.id} title={uploadTarget.title} onClose={() => setUploadTarget(null)} onUpload={(createNew) => uploadNote(uploadTarget.id, createNew)} />}
       {reloadRequired && <div role="alert">Local notes could not be reloaded. Editing is paused to protect your notes. <button onClick={() => window.location.reload()}>Reload local notes</button></div>}
 
+      {autoSync && autoSyncMessage && <div className="sync-status" role="status">{autoSyncMessage}</div>}
       {trashError && <p role="alert">{trashError}</p>}
-      <div className="workspace" inert={reloadRequired || trashBusy}>
+      <div className="workspace" inert={reloadRequired || trashBusy || autoSyncBusy}>
         <aside className="sidebar">
           <button
             className="new-note-button"
@@ -772,25 +822,25 @@ function App() {
                 <div className="editor-title">
                   <input
                     value={selectedNote.title}
+                    readOnly={selectedNote.read_only}
                     onChange={(event) =>
                       updateNoteField(
                         "title",
                         event.target.value,
                       )
                     }
-                    onBlur={saveCurrentNote}
                   />
 
                   <input
                     className="category-input"
                     value={selectedNote.category}
+                    readOnly={selectedNote.read_only}
                     onChange={(event) =>
                       updateNoteField(
                         "category",
                         event.target.value,
                       )
                     }
-                    onBlur={saveCurrentNote}
                     aria-label="Category"
                   />
                 </div>
@@ -801,6 +851,7 @@ function App() {
                       selectedNote.favorite ? "favorited" : ""
                     }`}
                     onClick={toggleFavorite}
+                    disabled={selectedNote.read_only}
                     title="Favorite"
                   >
                     {selectedNote.favorite ? "★" : "☆"}
@@ -809,6 +860,7 @@ function App() {
                   <button
                     className="editor-icon-button"
                     onClick={() => setDeleteConfirmation(selectedNote.id)}
+                    disabled={selectedNote.read_only}
                     title="Move note to local Trash"
                   >
                     🗑
@@ -816,7 +868,7 @@ function App() {
                 </div>
               </div>
 
-              {deleteConfirmation === selectedNote.id && (
+              {!selectedNote.read_only && deleteConfirmation === selectedNote.id && (
                 <div className="link-editor" role="alert">
                   <span>Move “{selectedNote.title}” to local Trash? You can restore it later. Nextcloud is unchanged.</span>
                   <button onClick={deleteNote}>Move to Trash</button>
@@ -827,9 +879,9 @@ function App() {
               <div className="editor-mode" role="group" aria-label="Editor display mode">
                 <button aria-pressed={!previewMode} onClick={() => changeEditorMode(false)}>Edit</button>
                 <button aria-pressed={previewMode} onClick={() => changeEditorMode(true)}>Preview</button>
-                {previewMode && <span>Read-only text · links inactive · images not loaded</span>}
+                {!previewMode && <button aria-pressed={livePreview} onClick={() => setLivePreview(value => !value)}>Live preview</button>}
               </div>
-              {!previewMode && <div className="formatting-toolbar" onMouseDown={(event) => event.preventDefault()}>
+              {!previewMode && !selectedNote.read_only && <div className="formatting-toolbar" onMouseDown={(event) => event.preventDefault()}>
                 <button
                   title="Bold"
                   onClick={() => formatSelection("**")}><strong>B</strong></button>
@@ -917,7 +969,7 @@ function App() {
                 </button>
               </div>}
 
-              {pendingLink && !previewMode && (
+              {pendingLink && !previewMode && !selectedNote.read_only && (
                 <form
                   className="link-editor"
                   onSubmit={(event) => {
@@ -951,25 +1003,31 @@ function App() {
 
               {previewMode ? <section key={selectedNote.id} className="markdown-preview" aria-label="Markdown preview" tabIndex={0}>
                 <PreviewBoundary key={selectedNote.id}><MarkdownPreview content={selectedNote.content} /></PreviewBoundary>
-              </section> : <textarea
+              </section> : <div className={livePreview ? "editor-split" : "editor-source"}>
+                <textarea
                 ref={editorRef}
                 className="editor-content"
                 value={selectedNote.content}
+                readOnly={selectedNote.read_only}
                 onChange={(event) =>
                   updateNoteField(
                     "content",
                     event.target.value,
                   )
                 }
-                onBlur={saveCurrentNote}
                 spellCheck={false}
-              />}
+              />
+                {livePreview && <section className="markdown-preview" aria-label="Live Markdown preview" tabIndex={0}>
+                  <PreviewBoundary key={selectedNote.id}><MarkdownPreview content={selectedNote.content} interactive={false} /></PreviewBoundary>
+                </section>}
+              </div>}
 
               <div className="editor-footer">
                 <NoteSyncStatus note={selectedNote} saving={pendingSaves > 0}
                   paused={settingsOpen || refreshOpen || conflictsOpen || recoveryOpen || trashOpen || trashBusy || importMarkdownOpen || !!exportTarget || !!uploadTarget}
                   saveFailed={!!saveError || reloadRequired}
                   onConflicts={() => setConflictsOpen(true)} onRecovery={() => setRecoveryOpen(true)} />
+                {selectedNote.read_only && <span>Read-only on Nextcloud</span>}
                 <span>Markdown</span>
                 <span>•</span>
                 <span role="status">{saveError ?? (pendingSaves > 0 ? "Saving…" : "Saved locally")}</span>

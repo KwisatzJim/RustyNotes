@@ -1,9 +1,9 @@
 # Nextcloud authentication test (macOS)
 
 RustyNotes uses Login Flow v2 and supports a read-only connection check,
-insert-only import, download-only refresh, and manual two-way sync for linked
-notes. Use **Upload selected note…** to create a Nextcloud copy of a local-only
-note. Trash is local to this installation.
+insert-only import, download-only refresh, and manual or automatic two-way sync.
+Use disposable notes for creation and deletion tests. For regular workflows and
+account settings, see [How Nextcloud synchronization works](README.md#how-nextcloud-synchronization-works).
 
 ## Manual test
 
@@ -60,6 +60,19 @@ RustyNotes and the other in Nextcloud. In RustyNotes, choose **Sync with
 Nextcloud…** and then **Sync now**. Confirm that both edits reached the other
 side and the summary reports one downloaded update and one confirmed upload.
 Run Sync again without editing either note and expect zero transfers.
+
+Use a disposable account with a clean local collection when testing bulk creation.
+Create a new local note, select **Upload all unlinked local notes to this account**,
+and confirm the note appears once on Nextcloud. Move it to Trash, choose **Sync
+deletion…**, and check that the server copy is removed and the local copy can be
+restored. Separately, delete a disposable linked note from Nextcloud and check
+that Sync moves its unchanged local copy to Trash. Repeat with an unsent edit
+and check that the local note remains in the editor.
+
+Enable automatic sync in Settings, reopen RustyNotes, and leave the editor idle.
+Confirm that an edit to an already linked note transfers without pressing Sync.
+Sign out, reopen Settings, and verify the app asks for authorization when no saved
+login remains for that server.
 
 ## Safe download-only refresh
 

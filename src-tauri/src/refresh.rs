@@ -13,6 +13,8 @@ pub struct RefreshSummary {
     pub unchanged: usize,
     pub locally_deleted: usize,
     pub server_missing: usize,
+    pub server_trashed: usize,
+    pub read_only_edits: usize,
     #[serde(skip)]
     pub(crate) upload_candidates: Vec<UploadCandidate>,
 }
@@ -26,6 +28,7 @@ pub(crate) struct UploadCandidate {
 pub struct SyncSummary {
     pub(crate) refresh: RefreshSummary,
     pub(crate) uploaded: usize,
+    pub(crate) created: usize,
     pub(crate) uploads_deferred: usize,
     pub(crate) upload_issues: Vec<UploadIssue>,
 }
@@ -74,6 +77,7 @@ fn apply(
     server: &str,
     account: &str,
     notes: &[RemoteNote],
+    sync_deletions: bool,
 ) -> Result<RefreshSummary, Box<dyn std::error::Error>> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
@@ -92,8 +96,8 @@ fn apply(
             "SELECT local_id, original_snapshot FROM imported_notes WHERE server=?1 AND account=?2 AND remote_id=?3",
             (server, account, remote.id), |r| Ok((r.get(0)?, r.get(1)?)),
         ).optional()?;
-        let remote_snapshot = serde_json::to_string(remote)?;
         let Some((local_id, baseline)) = mapping else {
+            let remote_snapshot = serde_json::to_string(remote)?;
             tx.execute("INSERT INTO notes (title, content, category, favorite, modified_at) VALUES (?1,?2,?3,?4,?5)",
                 (&remote.title, &remote.content, &remote.category, remote.favorite, remote.modified))?;
             tx.execute("INSERT INTO imported_notes (server,account,remote_id,local_id,original_snapshot) VALUES (?1,?2,?3,?4,?5)",
@@ -117,14 +121,31 @@ fn apply(
                 },
             )
             .optional()?;
+        let mut base: RemoteNote = serde_json::from_str(&baseline)?;
+        if base.id != remote.id {
+            return Err("Invalid baseline identity".into());
+        }
+        let readonly = remote.readonly.or(base.readonly);
+        // Permissions can change even when local edits prevent advancing the common content.
+        if base.readonly != readonly {
+            base.readonly = readonly;
+            tx.execute(
+                "UPDATE imported_notes SET original_snapshot=?1 WHERE local_id=?2",
+                (serde_json::to_string(&base)?, local_id),
+            )?;
+        }
         let Some(local) = local else {
             summary.locally_deleted += 1;
             continue;
         };
-        let base: RemoteNote = serde_json::from_str(&baseline)?;
-        if base.id != remote.id {
-            return Err("Invalid baseline identity".into());
-        }
+        let remote_snapshot = if remote.readonly == readonly {
+            serde_json::to_string(remote)?
+        } else {
+            serde_json::to_string(&RemoteNote {
+                readonly,
+                ..remote.clone()
+            })?
+        };
         let local_key = key(
             &local.title,
             &local.content,
@@ -142,10 +163,14 @@ fn apply(
         } else if server_key == base_key {
             archive_conflicts(&tx, local_id)?;
             summary.local_preserved += 1;
-            summary.upload_candidates.push(UploadCandidate {
-                id: local_id,
-                title: local.title,
-            });
+            if readonly == Some(true) {
+                summary.read_only_edits += 1;
+            } else {
+                summary.upload_candidates.push(UploadCandidate {
+                    id: local_id,
+                    title: local.title,
+                });
+            }
             continue;
         } else {
             let current: Option<(String, String)> = tx
@@ -177,16 +202,63 @@ fn apply(
             (&remote_snapshot, local_id),
         )?;
     }
-    {
-        let mut query = tx.prepare("SELECT remote_id FROM imported_notes JOIN notes ON notes.id=imported_notes.local_id WHERE server=?1 AND account=?2")?;
-        for id in query.query_map((server, account), |r| r.get::<_, i64>(0))? {
-            if !seen.contains(&id?) {
-                summary.server_missing += 1;
-            }
+    let missing = {
+        let mut query = tx.prepare(
+            "SELECT remote_id,local_id FROM imported_notes JOIN notes ON notes.id=imported_notes.local_id
+             WHERE server=?1 AND account=?2",
+        )?;
+        let ids = query
+            .query_map((server, account), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.into_iter().filter(|(id, _)| !seen.contains(id))
+    };
+    for (_, local_id) in missing {
+        if sync_deletions && trash_missing_copy(&tx, local_id)? {
+            summary.server_trashed += 1;
+        } else {
+            summary.server_missing += 1;
         }
     }
     tx.commit()?;
     Ok(summary)
+}
+
+fn trash_missing_copy(db: &Connection, id: i64) -> rusqlite::Result<bool> {
+    let moved = db.execute(
+        "INSERT INTO trashed_notes
+         SELECT n.id,n.title,n.content,n.category,n.favorite,n.modified_at
+         FROM notes n JOIN imported_notes i ON i.local_id=n.id
+         WHERE n.id=?1 AND CASE WHEN json_valid(i.original_snapshot) THEN
+             n.title=json_extract(i.original_snapshot,'$.title')
+         AND n.content=json_extract(i.original_snapshot,'$.content')
+         AND n.category=json_extract(i.original_snapshot,'$.category')
+         AND n.favorite=json_extract(i.original_snapshot,'$.favorite')
+         ELSE 0 END
+         AND NOT EXISTS(SELECT 1 FROM refresh_conflicts c
+             LEFT JOIN conflict_resolutions r ON r.conflict_id=c.id
+             WHERE c.local_id=n.id AND r.conflict_id IS NULL)",
+        [id],
+    )?;
+    if moved == 0 {
+        return Ok(false);
+    }
+    db.execute("DELETE FROM notes WHERE id=?1", [id])?;
+    db.execute("DELETE FROM imported_notes WHERE local_id=?1", [id])?;
+    Ok(true)
+}
+
+pub(crate) fn store_sync(
+    connection: &mut Connection,
+    server: &str,
+    account: &str,
+    notes: &[RemoteNote],
+) -> Result<RefreshSummary, String> {
+    apply(connection, server, account, notes, true).map_err(|_| {
+        "Could not safely apply changes from Nextcloud. No local sync changes were committed."
+            .into()
+    })
 }
 
 pub fn store_refresh(
@@ -195,7 +267,7 @@ pub fn store_refresh(
     account: &str,
     notes: &[RemoteNote],
 ) -> Result<RefreshSummary, String> {
-    apply(connection, server, account, notes).map_err(|_| "Could not safely apply the refresh. No refresh changes were committed; please retry. Existing notes and conflicts were preserved.".into())
+    apply(connection, server, account, notes, false).map_err(|_| "Could not safely apply the refresh. No refresh changes were committed; please retry. Existing notes and conflicts were preserved.".into())
 }
 
 #[derive(Serialize)]
@@ -320,6 +392,32 @@ mod tests {
         assert_eq!(conflict_count(&db), 0);
     }
     #[test]
+    fn read_only_changes_are_saved_even_when_local_edits_exist() {
+        let mut db = setup();
+        db.execute("UPDATE notes SET content='local edit'", [])
+            .unwrap();
+        let mut incoming = remote("base");
+        incoming.readonly = Some(true);
+        let run = |db: &mut Connection, remote| {
+            store_refresh(db, "https://cloud/", "jim", &[remote]).unwrap()
+        };
+        let result = run(&mut db, incoming.clone());
+        assert_eq!(result.read_only_edits, 1);
+        assert!(result.upload_candidates.is_empty());
+        assert!(crate::db::is_read_only(&db, 1).unwrap());
+        assert!(crate::trash::move_note(&mut db, 1).is_err());
+        assert_eq!(content(&db), "local edit");
+
+        incoming.readonly = None;
+        assert!(run(&mut db, incoming.clone()).upload_candidates.is_empty());
+        assert!(crate::db::is_read_only(&db, 1).unwrap());
+
+        incoming.readonly = Some(false);
+        assert_eq!(run(&mut db, incoming).upload_candidates.len(), 1);
+        assert!(!crate::db::is_read_only(&db, 1).unwrap());
+    }
+
+    #[test]
     fn sync_candidates_include_only_linked_local_edits_with_an_unchanged_server_copy() {
         let mut db = setup();
         let note = |id, content| RemoteNote {
@@ -434,6 +532,37 @@ mod tests {
         );
         assert_eq!(conflict_count(&db), 2);
     }
+    #[test]
+    fn sync_archives_only_unchanged_notes_missing_from_nextcloud() {
+        let mut db = setup();
+        let mut other = remote("base");
+        other.id = 2;
+        crate::import::store_batch(&mut db, "https://cloud/", "jim", &[other]).unwrap();
+        db.execute("UPDATE notes SET content='unsent' WHERE id=2", [])
+            .unwrap();
+        let result = store_sync(&mut db, "https://cloud/", "jim", &[]).unwrap();
+        assert_eq!((result.server_trashed, result.server_missing), (1, 1));
+        assert_eq!(
+            db.query_row("SELECT content FROM trashed_notes WHERE id=1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            "base"
+        );
+        assert_eq!(
+            db.query_row("SELECT content FROM notes WHERE id=2", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "unsent"
+        );
+        assert_eq!(
+            store_sync(&mut db, "https://cloud/", "jim", &[])
+                .unwrap()
+                .server_trashed,
+            0
+        );
+    }
+
     #[test]
     fn local_and_server_deletions_are_preserved() {
         let mut db = setup();

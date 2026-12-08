@@ -129,6 +129,8 @@ fn copy_rows(target: &Connection, source: &Connection) -> rusqlite::Result<()> {
             row?;
         }
     }
+    // Restoring an old database must not silently re-enable network writes.
+    target.execute("DELETE FROM settings WHERE key LIKE 'auto_sync:%'", [])?;
     validate(target)
 }
 

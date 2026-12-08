@@ -15,6 +15,7 @@ fn read_note(row: &rusqlite::Row<'_>) -> Result<Note> {
 
 pub(crate) fn move_note(connection: &mut Connection, id: i64) -> Result<()> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    db::require_writable(&tx, id)?;
     // Both changes commit together, or neither happens. Never replace a saved copy.
     let added = tx.execute("INSERT INTO trashed_notes SELECT id,title,content,category,favorite,modified_at FROM notes WHERE id=?1", [id])?;
     if added == 0 {
@@ -41,12 +42,74 @@ fn restore(connection: &mut Connection, id: i64) -> Result<Note> {
     Ok(note)
 }
 
+pub(crate) fn deletion_baseline(
+    id: i64,
+    server: &str,
+    account: &str,
+) -> std::result::Result<crate::notes_api::RemoteNote, String> {
+    let db = db::open_database().map_err(|_| "Could not open Trash.")?;
+    let (remote_id, snapshot): (i64, String) = db
+        .query_row(
+            "SELECT i.remote_id,i.original_snapshot FROM trashed_notes t
+         JOIN imported_notes i ON t.id=i.local_id WHERE t.id=?1 AND i.server=?2 AND i.account=?3",
+            (id, server, account),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| "This trashed note is not linked to the active Nextcloud account.")?;
+    let baseline: crate::notes_api::RemoteNote = serde_json::from_str(&snapshot)
+        .map_err(|_| "Could not read the saved Nextcloud version.")?;
+    if baseline.id != remote_id || remote_id <= 0 || baseline.readonly == Some(true) {
+        return Err("This note is read-only or its saved Nextcloud link is invalid.".into());
+    }
+    let conflict: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM refresh_conflicts c LEFT JOIN conflict_resolutions r
+         ON r.conflict_id=c.id WHERE c.local_id=?1 AND r.conflict_id IS NULL)",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(|_| "Could not check for conflicts.")?;
+    if conflict {
+        return Err(
+            "Restore the note and resolve its saved conflict before syncing the deletion.".into(),
+        );
+    }
+    Ok(baseline)
+}
+
+pub(crate) fn finish_deletion(
+    id: i64,
+    server: &str,
+    account: &str,
+    remote_id: i64,
+) -> std::result::Result<(), String> {
+    let db = db::open_database()
+        .map_err(|_| "Nextcloud confirmed deletion, but local storage could not be opened.")?;
+    db.execute(
+        "DELETE FROM imported_notes WHERE local_id=?1 AND server=?2 AND account=?3 AND remote_id=?4",
+        (id, server, account, remote_id),
+    ).map_err(|_| "Nextcloud confirmed deletion, but the local link could not be cleared.")?;
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+pub struct TrashedNote {
+    #[serde(flatten)]
+    note: Note,
+    linked: bool,
+}
+
 #[tauri::command]
-pub fn list_trashed_notes() -> std::result::Result<Vec<Note>, String> {
+pub fn list_trashed_notes() -> std::result::Result<Vec<TrashedNote>, String> {
     let connection = db::open_database().map_err(|e| e.to_string())?;
-    let mut statement = connection.prepare("SELECT id,title,content,category,favorite,modified_at FROM trashed_notes ORDER BY modified_at DESC,id DESC").map_err(|e| e.to_string())?;
+    let mut statement = connection.prepare("SELECT t.id,t.title,t.content,t.category,t.favorite,t.modified_at,i.local_id IS NOT NULL FROM trashed_notes t LEFT JOIN imported_notes i ON i.local_id=t.id ORDER BY t.modified_at DESC,t.id DESC").map_err(|e| e.to_string())?;
     let notes = statement
-        .query_map([], read_note)
+        .query_map([], |row| {
+            Ok(TrashedNote {
+                note: read_note(row)?,
+                linked: row.get(6)?,
+            })
+        })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>>>()
         .map_err(|e| e.to_string())?;
@@ -54,8 +117,11 @@ pub fn list_trashed_notes() -> std::result::Result<Vec<Note>, String> {
 }
 
 #[tauri::command]
-pub fn restore_note(id: i64) -> std::result::Result<Note, String> {
-    restore(&mut db::open_database().map_err(|e| e.to_string())?, id).map_err(|e| e.to_string())
+pub fn restore_note(id: i64) -> std::result::Result<db::ListedNote, String> {
+    let mut connection = db::open_database().map_err(|e| e.to_string())?;
+    let note = restore(&mut connection, id).map_err(|e| e.to_string())?;
+    let read_only = db::is_read_only(&connection, id).map_err(|e| e.to_string())?;
+    Ok(db::ListedNote { note, read_only })
 }
 
 #[cfg(test)]

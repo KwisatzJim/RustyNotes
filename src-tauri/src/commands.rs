@@ -24,7 +24,7 @@ pub fn get_build_info() -> BuildInfo {
 }
 
 #[command]
-pub fn get_notes() -> Result<Vec<Note>, String> {
+pub fn get_notes() -> Result<Vec<db::ListedNote>, String> {
     db::get_notes().map_err(|error| error.to_string())
 }
 
@@ -37,6 +37,7 @@ pub fn create_note(title: String, content: String, category: String) -> Result<N
 pub fn update_note(note: Note, expected: Note) -> Result<Note, String> {
     db::update_note(note, expected).map_err(|error| match error {
         rusqlite::Error::QueryReturnedNoRows => "This note changed in another RustyNotes window or was moved to Trash. Your edits are still in the editor. Copy them before reloading RustyNotes.".into(),
+        rusqlite::Error::SqliteFailure(code, Some(message)) if code.code == rusqlite::ErrorCode::ReadOnly => format!("{message} Your edits are still in the editor. Copy them before refreshing."),
         _ => "Save failed. Your edits remain in the editor. Retry before closing.".into(),
     })
 }

@@ -37,6 +37,33 @@ pub fn is_local_only_note(id: i64) -> Result<bool, String> {
     local(&db, id)?;
     Ok(!linked(&db, id)?)
 }
+pub(crate) fn list_new() -> Result<Vec<crate::refresh::UploadCandidate>, String> {
+    let db = crate::db::open_database().map_err(|_| "Could not open local storage.")?;
+    new_candidates(&db)
+}
+
+fn new_candidates(db: &Connection) -> Result<Vec<crate::refresh::UploadCandidate>, String> {
+    let mut query = db
+        .prepare(
+            "SELECT n.id,n.title FROM notes n
+         WHERE NOT EXISTS(SELECT 1 FROM imported_notes i WHERE i.local_id=n.id)
+           AND NOT EXISTS(SELECT 1 FROM note_creation_attempts a WHERE a.local_id=n.id AND a.completed=0)
+           AND NOT EXISTS(SELECT 1 FROM creation_recoveries r WHERE r.copy_id=n.id)
+         ORDER BY n.id",
+        )
+        .map_err(|_| "Could not list new local notes.")?;
+    let rows = query
+        .query_map([], |row| {
+            Ok(crate::refresh::UploadCandidate {
+                id: row.get(0)?,
+                title: row.get(1)?,
+            })
+        })
+        .map_err(|_| "Could not read new local notes.")?;
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(|_| "Could not read new local notes.".into())
+}
+
 pub(crate) fn begin(
     db: &mut Connection,
     server: &str,
@@ -52,7 +79,18 @@ pub(crate) fn begin(
     let note = local(&tx, id)?;
     let snapshot = serde_json::to_string(&note)
         .map_err(|_| "Could not preserve the local note.".to_string())?;
-    tx.execute("INSERT INTO note_creation_attempts(local_id,server,account,local_snapshot) VALUES (?1,?2,?3,?4)",(id,server,account,snapshot)).map_err(|_| REVIEW.to_string())?;
+    let recorded = tx.execute(
+        "INSERT INTO note_creation_attempts(local_id,server,account,local_snapshot) VALUES (?1,?2,?3,?4)
+         ON CONFLICT(local_id) DO UPDATE SET server=excluded.server,account=excluded.account,
+             local_snapshot=excluded.local_snapshot,server_snapshot=NULL,completed=0
+         WHERE note_creation_attempts.completed=1",
+        (id,server,account,snapshot),
+    ).map_err(|_| "Could not record the upload attempt.")?;
+    if recorded != 1 {
+        return Err(REVIEW.into());
+    }
+    tx.execute("DELETE FROM creation_recoveries WHERE local_id=?1", [id])
+        .map_err(|_| "Could not reset the previous upload recovery record.")?;
     tx.commit().map_err(|_| {
         "Could not record the upload attempt. No create request was sent.".to_string()
     })?;
@@ -246,6 +284,22 @@ mod tests {
         }
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn bulk_create_skips_recovery_copies_and_uncertain_attempts() {
+        let mut db = setup();
+        db.execute_batch(
+            "INSERT INTO notes(title,content,modified_at) VALUES('Recovery copy','text',1),('New','text',1);
+             INSERT INTO creation_recoveries VALUES(9,2,'comparison');",
+        ).unwrap();
+        begin(&mut db, SERVER, "jim", 1).unwrap();
+        let ids: Vec<_> = new_candidates(&db)
+            .unwrap()
+            .into_iter()
+            .map(|note| note.id)
+            .collect();
+        assert_eq!(ids, vec![3]);
+    }
+
     #[test]
     fn journal_failure_stops_before_network_and_retains_note() {
         let mut db = setup();

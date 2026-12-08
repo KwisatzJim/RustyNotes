@@ -754,3 +754,10 @@ input:focus-visible, textarea:focus-visible, select:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
 }
+
+.editor-source, .editor-split { display: flex; flex: 1; min-height: 0; min-width: 0; }
+.editor-split > * { flex: 1 1 0; min-width: 0; }
+.editor-split .markdown-preview { border-left: 1px solid var(--border); }
+.markdown-preview img { display: block; max-width: 100%; height: auto; }
+.markdown-preview button.preview-link { cursor: pointer; padding: 0; background: transparent; border: 0; font: inherit; text-decoration: underline; }
+.settings-dialog input[type="checkbox"] { width: auto; }

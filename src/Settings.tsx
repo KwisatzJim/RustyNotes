@@ -5,9 +5,10 @@ import type { RefreshSummary } from "./syncTypes";
 interface LoginStatus { login_name: string | null; pending: boolean }
 interface ImportSummary { added: number; skipped: number }
 
-export function Settings({ onClose, onImported, onRefresh }: { onClose: () => void; onImported: () => Promise<void>; onRefresh: () => Promise<RefreshSummary> }) {
+export function Settings({ onClose, onImported, onRefresh, autoSync, onAutoSync }: { onClose: () => void; onImported: () => Promise<void>; onRefresh: () => Promise<RefreshSummary>; autoSync: boolean; onAutoSync: (enabled: boolean) => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [serverUrl, setServerUrl] = useState("");
+  const [recentServers, setRecentServers] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -27,6 +28,7 @@ export function Settings({ onClose, onImported, onRefresh }: { onClose: () => vo
   useEffect(() => {
     let active = true;
     dialog.current?.showModal();
+    void invoke<string[]>("list_recent_servers").then(servers => { if (active) setRecentServers(servers); }).catch(() => undefined);
     invoke<string | null>("get_server_url")
       .then(async (value) => {
         if (!active) return;
@@ -48,6 +50,11 @@ export function Settings({ onClose, onImported, onRefresh }: { onClose: () => vo
     return () => window.clearTimeout(timer);
   }, [loginState, error, canceling]);
 
+  function editServer(value: string) {
+    setServerUrl(value); setSaved(false); setError(""); setLoginName(null); setLoginState("idle");
+    setNoteCount(null); setImportSummary(null); setRefreshSummary(null);
+  }
+
   async function save() {
     if (networkBusy || loginActive || saving) return;
     setNoteCount(null);
@@ -63,6 +70,7 @@ export function Settings({ onClose, onImported, onRefresh }: { onClose: () => vo
       const status = await invoke<LoginStatus>("get_login_status");
       setLoginName(status.login_name);
       setLoginState(status.pending ? "waiting" : status.login_name ? "connected" : "idle");
+      onAutoSync(await invoke<boolean>("get_auto_sync"));
     } catch (failure) {
       setError(typeof failure === "string" ? failure : "Could not save settings.");
     } finally {
@@ -93,7 +101,10 @@ export function Settings({ onClose, onImported, onRefresh }: { onClose: () => vo
     setLoginState("checking");
     try {
       const login = await invoke<string | null>("poll_login");
-      if (login) { setLoginName(login); setLoginState("connected"); }
+      if (login) {
+        setLoginName(login); setLoginState("connected");
+        onAutoSync(await invoke<boolean>("get_auto_sync").catch(() => false));
+      }
       else setLoginState("waiting");
     } catch (failure) {
       setLoginState("waiting");
@@ -111,6 +122,32 @@ export function Settings({ onClose, onImported, onRefresh }: { onClose: () => vo
       setError("Could not cancel login. Please try again.");
       setCanceling(false);
     }
+  }
+
+  async function saveAutoSync(enabled: boolean) {
+    if (saving || networkBusy) return;
+    setSaving(true); setError("");
+    try {
+      await invoke("set_auto_sync", { enabled });
+      onAutoSync(enabled);
+    } catch (failure) { setError(typeof failure === "string" ? failure : "Could not update automatic sync."); }
+    finally { setSaving(false); }
+  }
+
+  async function signOut() {
+    if (saving || networkBusy || loginState !== "connected") return;
+    setSaving(true); setError("");
+    try {
+      await invoke("sign_out");
+      onAutoSync(false);
+      setLoginName(null);
+      setLoginState("idle");
+      setNoteCount(null);
+      setImportSummary(null);
+      setRefreshSummary(null);
+    } catch (failure) {
+      setError(typeof failure === "string" ? failure : "Could not sign out.");
+    } finally { setSaving(false); }
   }
 
   async function checkNotes() {
@@ -166,9 +203,14 @@ export function Settings({ onClose, onImported, onRefresh }: { onClose: () => vo
         <label htmlFor="server-url">Nextcloud server address</label>
         <input id="server-url" type="text" inputMode="url" autoCapitalize="none" spellCheck={false}
           placeholder="https://cloud.example.com" value={serverUrl} disabled={loading || saving || loginActive || canceling || networkBusy}
-          aria-describedby="server-url-help" onChange={(event) => {
-            setServerUrl(event.target.value); setSaved(false); setError(""); setLoginName(null); setLoginState("idle"); setNoteCount(null); setImportSummary(null); setRefreshSummary(null);
-          }} />
+          aria-describedby="server-url-help" onChange={event => editServer(event.target.value)} />
+        {recentServers.some(server => server !== serverUrl) && <label>
+          Previously used server
+          <select value="" disabled={loading || saving || loginActive || networkBusy} onChange={event => editServer(event.target.value)}>
+            <option value="" disabled>Choose a server</option>
+            {recentServers.filter(server => server !== serverUrl).map(server => <option key={server}>{server}</option>)}
+          </select>
+        </label>}
         <p id="server-url-help">Use your HTTPS base address, including a subfolder if needed (for example /nextcloud). Do not enter a password or a Notes-page URL.</p>
         {error && <p role="alert">{error}</p>}
         <p role="status">{loading ? "Loading…" : loginState === "connected" ? `Connected as ${loginName}.` : loginState === "starting" ? "Contacting your Nextcloud server…" : loginState === "checking" ? "Checking authorization…" : loginState === "waiting" ? "Finish authorizing RustyNotes in your browser. This window checks automatically." : saved ? "Address saved locally. Ready to authorize." : "Save or authorize this server. No note synchronization occurs yet."}</p>
@@ -185,6 +227,8 @@ export function Settings({ onClose, onImported, onRefresh }: { onClose: () => vo
         {loginActive && <p>Cancel stops local login checks. If you already granted access, you can revoke the RustyNotes app password in Nextcloud’s Security settings.</p>}
         {loginState === "connected" && (
           <>
+            <button className="connect-button" type="button" disabled={saving || networkBusy} onClick={() => void signOut()}>Sign out</button>
+            <label><input type="checkbox" checked={autoSync} disabled={saving || networkBusy} onChange={event => void saveAutoSync(event.target.checked)} /> Sync linked notes automatically while RustyNotes is open</label>
             <button className="connect-button" type="button" disabled={networkBusy || saving || loading} onClick={() => void checkNotes()}>
               {checkingNotes ? "Checking Notes API…" : "Check Notes connection"}
             </button>

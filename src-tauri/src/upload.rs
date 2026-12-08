@@ -34,6 +34,9 @@ pub(crate) fn prepare(
     if baseline.id <= 0 {
         return Err("Invalid saved server note ID.".into());
     }
+    if baseline.readonly == Some(true) {
+        return Err("This note is read-only on Nextcloud.".into());
+    }
     let unresolved: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM refresh_conflicts c LEFT JOIN conflict_resolutions r ON r.conflict_id=c.id WHERE c.local_id=?1 AND r.conflict_id IS NULL)", [id], |r|r.get(0)).map_err(|_| "Could not check saved conflicts.".to_string())?;
     if unresolved {
         return Err("Resolve this note's saved conflict before uploading.".into());
@@ -204,6 +207,115 @@ where
     }
     Ok(result)
 }
+/// Nextcloud Notes does not enforce If-Match on DELETE. This is only called
+/// after explicit confirmation for one trashed note, never from automatic sync.
+pub(crate) async fn delete_trashed(
+    client: Client,
+    server: &str,
+    username: &str,
+    password: &str,
+    baseline: &RemoteNote,
+) -> Result<(), String> {
+    delete_exchange(&client, server, username, password, baseline, |request| {
+        let client = client.clone();
+        async move { client.execute(request).await.map_err(|_| ()) }
+    })
+    .await
+}
+
+async fn delete_exchange<F, Fut>(
+    client: &Client,
+    server: &str,
+    username: &str,
+    password: &str,
+    baseline: &RemoteNote,
+    mut execute: F,
+) -> Result<(), String>
+where
+    F: FnMut(reqwest::Request) -> Fut,
+    Fut: std::future::Future<Output = Result<Response, ()>>,
+{
+    let endpoint = Url::parse(&crate::settings::normalize_server_url(server)?)
+        .and_then(|url| {
+            url.join(&format!(
+                "index.php/apps/notes/api/v1/notes/{}",
+                baseline.id
+            ))
+        })
+        .map_err(|_| "Invalid Notes address.")?;
+    let request = client
+        .get(endpoint.clone())
+        .basic_auth(username, Some(password))
+        .header("Accept", "application/json")
+        .build()
+        .map_err(|_| "Could not prepare the server check.")?;
+    let response = execute(request)
+        .await
+        .map_err(|_| "Could not check the server note. No deletion was sent.")?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Err("Nextcloud could not find this note. No deletion was sent. Your local copy is still in Trash.".into());
+    }
+    if response.status() != StatusCode::OK {
+        return Err(format!(
+            "Server check returned HTTP {}. No deletion was sent.",
+            response.status().as_u16()
+        ));
+    }
+    let remote = read_note(response, baseline.id).await?;
+    verify_deletion(baseline, &remote)?;
+    let request = client
+        .delete(endpoint)
+        .basic_auth(username, Some(password))
+        .header("Accept", "application/json")
+        .build()
+        .map_err(|_| "Could not prepare the deletion.")?;
+    let mut response = execute(request)
+        .await
+        .map_err(|_| DELETE_UNCERTAIN.to_string())?;
+    if response.status() == StatusCode::NO_CONTENT {
+        return Ok(());
+    }
+    if response.status() != StatusCode::OK {
+        return Err(format!(
+            "Nextcloud returned HTTP {}. {DELETE_UNCERTAIN}",
+            response.status().as_u16()
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| DELETE_UNCERTAIN.to_string())?
+    {
+        if body.len() + chunk.len() > 4096 {
+            return Err(DELETE_UNCERTAIN.into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if serde_json::from_slice::<Vec<serde_json::Value>>(&body).is_ok_and(|items| items.is_empty()) {
+        return Ok(());
+    }
+    Err(DELETE_UNCERTAIN.into())
+}
+
+const DELETE_UNCERTAIN: &str =
+    "The deletion could not be confirmed. Check Nextcloud. Your local copy is still in Trash.";
+
+fn verify_deletion(baseline: &RemoteNote, remote: &RemoteNote) -> Result<(), String> {
+    if remote.readonly != Some(false) {
+        return Err(
+            "Nextcloud did not confirm that this note is writable. No deletion was sent.".into(),
+        );
+    }
+    if remote.id != baseline.id
+        || remote_fields(remote) != remote_fields(baseline)
+        || remote.modified != baseline.modified
+    {
+        return Err("This note changed on Nextcloud. Restore the local note, refresh, and review the changes before trying again.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn finish(
     db: &mut Connection,
     server: &str,
@@ -317,6 +429,52 @@ mod tests {
         .unwrap();
         assert!(prepare(&db, "https://cloud/nextcloud/", "jim", 1).is_err());
     }
+    #[tokio::test]
+    async fn deletion_checks_before_sending_and_requires_a_notes_response() {
+        for (server_copy, delete_body, expected_requests, success) in [
+            ("changed", None, 1, false),
+            ("base", Some("<html>login required</html>"), 2, false),
+            ("base", Some("[]"), 2, true),
+        ] {
+            let check = response(200, "1.3", &remote(server_copy));
+            let responses = std::iter::once(check).chain(delete_body.map(|body| {
+                Response::from(http::Response::new(reqwest::Body::from(body.to_owned())))
+            }));
+            let mut responses = responses.into_iter();
+            let mut methods = Vec::new();
+            let result = delete_exchange(
+                &Client::new(),
+                "https://cloud/nextcloud/",
+                "jim",
+                "test",
+                &remote("base"),
+                |request| {
+                    methods.push(request.method().clone());
+                    std::future::ready(Ok(responses.next().unwrap()))
+                },
+            )
+            .await;
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(methods.len(), expected_requests);
+            assert_eq!(methods[0], reqwest::Method::GET);
+            if expected_requests == 2 {
+                assert_eq!(methods[1], reqwest::Method::DELETE);
+            }
+        }
+    }
+
+    #[test]
+    fn server_deletion_requires_the_saved_version_and_write_permission() {
+        let baseline = remote("base");
+        assert!(verify_deletion(&baseline, &remote("base")).is_ok());
+        assert!(verify_deletion(&baseline, &remote("new")).is_err());
+        let mut readonly = remote("base");
+        readonly.readonly = Some(true);
+        assert!(verify_deletion(&baseline, &readonly).is_err());
+        readonly.readonly = None;
+        assert!(verify_deletion(&baseline, &readonly).is_err());
+    }
+
     #[test]
     fn validates_api_versions_and_single_strong_tags() {
         for version in ["", "1.0", "1.1", "2.0", "1.x"] {

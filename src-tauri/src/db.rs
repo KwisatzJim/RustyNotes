@@ -100,31 +100,59 @@ pub(crate) fn initialize_database(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub fn get_notes() -> Result<Vec<Note>> {
+#[derive(Serialize)]
+pub struct ListedNote {
+    #[serde(flatten)]
+    pub(crate) note: Note,
+    pub(crate) read_only: bool,
+}
+
+const READ_ONLY: &str = "CASE WHEN json_valid(i.original_snapshot)
+    THEN COALESCE(json_type(i.original_snapshot, '$.readonly') = 'true', 0) ELSE 0 END";
+
+pub(crate) fn is_read_only(db: &Connection, id: i64) -> Result<bool> {
+    db.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM imported_notes i WHERE local_id=?1 AND ({READ_ONLY}))"
+        ),
+        [id],
+        |row| row.get(0),
+    )
+}
+
+pub fn get_notes() -> Result<Vec<ListedNote>> {
     let connection = open_database()?;
-
-    let mut statement = connection.prepare(
-        r#"
-        SELECT id, title, content, category, favorite, modified_at
-        FROM notes
-        ORDER BY modified_at DESC
-        "#,
-    )?;
-
+    let mut statement = connection.prepare(&format!(
+        "SELECT n.id,n.title,n.content,n.category,n.favorite,n.modified_at,{READ_ONLY}
+         FROM notes n LEFT JOIN imported_notes i ON i.local_id=n.id
+         ORDER BY n.modified_at DESC"
+    ))?;
     let notes = statement
         .query_map([], |row| {
-            Ok(Note {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                content: row.get(2)?,
-                category: row.get(3)?,
-                favorite: row.get::<_, i64>(4)? != 0,
-                modified_at: row.get(5)?,
+            Ok(ListedNote {
+                note: Note {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    content: row.get(2)?,
+                    category: row.get(3)?,
+                    favorite: row.get(4)?,
+                    modified_at: row.get(5)?,
+                },
+                read_only: row.get(6)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-
     Ok(notes)
+}
+
+pub(crate) fn require_writable(db: &Connection, id: i64) -> Result<()> {
+    if is_read_only(db, id)? {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+            Some("This note is read-only on Nextcloud.".into()),
+        ));
+    }
+    Ok(())
 }
 
 pub fn create_note(title: &str, content: &str, category: &str) -> Result<Note> {
@@ -155,15 +183,17 @@ pub fn create_note(title: &str, content: &str, category: &str) -> Result<Note> {
 }
 
 pub fn update_note(note: Note, expected: Note) -> Result<Note> {
-    update_note_in(&open_database()?, note, &expected)
+    update_note_in(&mut open_database()?, note, &expected)
 }
 
-fn update_note_in(connection: &Connection, mut note: Note, expected: &Note) -> Result<Note> {
+fn update_note_in(connection: &mut Connection, mut note: Note, expected: &Note) -> Result<Note> {
     if note.id != expected.id {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    require_writable(&tx, note.id)?;
     note.modified_at = chrono::Utc::now().timestamp();
-    let updated = connection.execute(
+    let updated = tx.execute(
         "UPDATE notes SET title=?1, content=?2, category=?3, favorite=?4, modified_at=?5
          WHERE id=?6 AND title=?7 AND content=?8 AND category=?9 AND favorite=?10",
         (
@@ -182,6 +212,7 @@ fn update_note_in(connection: &Connection, mut note: Note, expected: &Note) -> R
     if updated != 1 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
+    tx.commit()?;
     Ok(note)
 }
 
@@ -214,11 +245,32 @@ mod path_tests {
     }
 
     #[test]
+    fn editing_a_server_read_only_note_is_rejected() {
+        let mut db = Connection::open_in_memory().unwrap();
+        initialize_database(&db).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO notes VALUES(1,'one','old','Personal',0,0);
+               INSERT INTO imported_notes VALUES('server','account',7,1,'{"readonly":true}');"#,
+        )
+        .unwrap();
+        let expected = trial_note(1);
+        let edited = Note {
+            content: "new".into(),
+            ..expected.clone()
+        };
+        assert!(update_note_in(&mut db, edited, &expected).is_err());
+        let content: String = db
+            .query_row("SELECT content FROM notes WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(content, "old");
+    }
+
+    #[test]
     fn updating_missing_note_returns_an_error() {
-        let connection = Connection::open_in_memory().unwrap();
+        let mut connection = Connection::open_in_memory().unwrap();
         initialize_database(&connection).unwrap();
         assert!(matches!(
-            update_note_in(&connection, trial_note(99), &trial_note(99)),
+            update_note_in(&mut connection, trial_note(99), &trial_note(99)),
             Err(rusqlite::Error::QueryReturnedNoRows)
         ));
         assert_eq!(
@@ -231,7 +283,7 @@ mod path_tests {
 
     #[test]
     fn updating_existing_note_changes_exactly_that_row() {
-        let connection = Connection::open_in_memory().unwrap();
+        let mut connection = Connection::open_in_memory().unwrap();
         initialize_database(&connection).unwrap();
         connection.execute(
             "INSERT INTO notes(id,title,content,category,favorite,modified_at) VALUES(1,'one','old','Personal',0,0),(2,'two','keep','Work',0,0)",
@@ -245,9 +297,9 @@ mod path_tests {
             favorite: true,
             ..expected.clone()
         };
-        let updated = update_note_in(&connection, changed, &expected).unwrap();
+        let updated = update_note_in(&mut connection, changed, &expected).unwrap();
         assert!(matches!(
-            update_note_in(&connection, expected.clone(), &expected),
+            update_note_in(&mut connection, expected.clone(), &expected),
             Err(rusqlite::Error::QueryReturnedNoRows)
         ));
         assert_eq!(

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { MarkdownPreview, MAX_PREVIEW_CHARACTERS } from '../src/MarkdownPreview.ts';
+import { MarkdownPreview, MAX_PREVIEW_CHARACTERS, previewUrl } from '../src/MarkdownPreview.ts';
 
 const render = content => renderToStaticMarkup(createElement(MarkdownPreview, { content }));
 
@@ -24,9 +24,13 @@ test('preview task checkboxes are read-only', () => {
   assert.equal((html.match(/disabled=""/g) || []).length, 2);
   assert.equal((html.match(/checked=""/g) || []).length, 1);
 });
-test('links and images never create navigations fetches or resource hints', () => {
+test('links and HTTPS images require an explicit click', () => {
   const html = render('[site](https://example.com) ![remote](https://example.com/tracker.png) ![local](file:///etc/passwd) ![data](data:image/png;base64,AAAA)\n\nhttps://example.com');
-  assert.ok(html.includes('remote — not loaded'));
+  assert.ok(html.includes('Load image: remote'));
+  assert.ok(html.includes('local — not loaded'));
+  assert.equal(previewUrl('https://user@example.com'), null);
+  assert.equal(previewUrl('http://example.com/image', true), null);
+  assert.equal(previewUrl('javascript:alert(1)'), null);
   assert.doesNotMatch(html, /<(a|img|link|iframe|video|audio)\b|\s(?:href|src|srcset)=/i);
 });
 test('raw HTML scripts and handlers cannot become executable DOM', () => {

@@ -6,10 +6,13 @@ export interface RefreshSummary {
   unchanged: number;
   locally_deleted: number;
   server_missing: number;
+  server_trashed: number;
+  read_only_edits: number;
 }
 export interface SyncSummary {
   refresh: RefreshSummary;
   uploaded: number;
+  created: number;
   uploads_deferred: number;
   upload_issues: { id: number; title: string; message: string }[];
 }
