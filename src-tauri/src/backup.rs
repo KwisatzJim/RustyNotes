@@ -104,12 +104,11 @@ pub(super) fn write_backup(source_path: &Path, destination: &Path) -> Result<(),
                 }
             }
         }
-        let check: String = target
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-            .map_err(|_| "Could not verify the backup database.")?;
-        if check != "ok" {
-            return Err("Backup verification failed. No completed backup was saved.".into());
-        }
+        crate::backup_preview::validate(&target).map_err(|_| {
+            "Backup structure or integrity verification failed. No completed backup was saved."
+        })?;
+        crate::backup_preview::validate_restore_limits(&target)
+            .map_err(|error| format!("No completed backup was saved. {error}"))?;
         target
             .close()
             .map_err(|_| "Could not finish the backup database.")?;
@@ -117,6 +116,17 @@ pub(super) fn write_backup(source_path: &Path, destination: &Path) -> Result<(),
     temp.as_file()
         .sync_all()
         .map_err(|_| "Could not finish writing the backup.")?;
+    if temp
+        .as_file()
+        .metadata()
+        .map_err(|_| "Could not check backup size.")?
+        .len()
+        > crate::backup_preview::MAX_BYTES
+    {
+        return Err(
+            "The backup exceeds the 128 MiB restore limit. No completed backup was saved.".into(),
+        );
+    }
     publish_backup(temp, &destination, &parent, sync_directory)
 }
 
@@ -244,9 +254,8 @@ mod tests {
             INSERT INTO imported_notes VALUES('https://example.com/','test-user',12,1,'snapshot');
             INSERT INTO note_creation_attempts VALUES(9,'https://example.com/','test-user','local',NULL,0);
             INSERT INTO creation_recoveries VALUES(9,1,'review');
-            CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
-            INSERT INTO settings VALUES('server_url','https://example.com/');
-            CREATE TABLE future_data(value TEXT); INSERT INTO future_data VALUES('preserved');").unwrap();
+            CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            INSERT INTO settings VALUES('server_url','https://example.com/');").unwrap();
         let output = dir.path().join("backup.sqlite3");
         write_backup(&source, &output).unwrap();
         let copy = Connection::open(&output).unwrap();
@@ -282,12 +291,6 @@ mod tests {
                 .unwrap(),
             "**latest**"
         );
-        assert_eq!(
-            copy.query_row("SELECT value FROM future_data", [], |r| r
-                .get::<_, String>(0))
-                .unwrap(),
-            "preserved"
-        );
         db.execute("UPDATE notes SET content='later'", []).unwrap();
         assert_eq!(
             copy.query_row("SELECT content FROM notes", [], |r| r.get::<_, String>(0))
@@ -300,6 +303,21 @@ mod tests {
             "ok"
         );
     }
+    #[test]
+    fn refuses_to_publish_backups_that_exceed_restore_limits() {
+        let (dir, source, db) = fixture();
+        let output = dir.path().join("oversized.sqlite3");
+        db.execute(
+            "INSERT INTO notes(title,content,modified_at) VALUES('large',?1,1)",
+            ["é".repeat(4 * 1024 * 1024 + 1)],
+        )
+        .unwrap();
+        assert!(write_backup(&source, &output)
+            .unwrap_err()
+            .contains("8 MiB"));
+        assert!(!output.exists());
+    }
+
     #[test]
     fn existing_files_bad_extensions_and_live_folder_are_rejected() {
         let (dir, source, _db) = fixture();

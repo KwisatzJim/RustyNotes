@@ -8,6 +8,7 @@ import { Settings } from "./Settings";
 import { Conflicts } from "./Conflicts";
 import { Upload } from "./Upload";
 import { Refresh } from "./Refresh";
+import { Sync } from "./Sync";
 import { Export } from "./Export";
 import { Backup } from "./Backup";
 import { MarkdownPreview, PreviewBoundary } from "./MarkdownPreview";
@@ -18,8 +19,8 @@ import { Recovery } from "./Recovery";
 import { NoteSyncStatus } from "./NoteSyncStatus";
 import { Trash } from "./Trash";
 import { About } from "./About";
-import type { ConflictSummary, RefreshSummary, ResolutionChoice } from "./syncTypes";
-import { formatHeading, formatBulletedList, formatNumberedList, formatChecklist, applyPendingLink, type FormattingResult, insertMarkdownTable } from "./editorFormatting";
+import type { ConflictSummary, RefreshSummary, ResolutionChoice, SyncSummary } from "./syncTypes";
+import { formatHeading, formatBulletedList, formatNumberedList, formatChecklist, applyPendingLink, type FormattingResult, insertMarkdownTable, storedTextOffset, editorTextOffset } from "./editorFormatting";
 
 interface Note {
   id: number;
@@ -43,6 +44,7 @@ function App() {
   }
   const [backupOpen, setBackupOpen] = useState(false);
   const [refreshOpen, setRefreshOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
   const [conflictsOpen, setConflictsOpen] = useState(false);
   const [uploadTarget, setUploadTarget] = useState<{ id: number; title: string } | null>(null);
   const [exportTarget, setExportTarget] = useState<{ id: number; title: string } | null>(null);
@@ -53,10 +55,11 @@ function App() {
   const trashLocked = useRef(false);
   const [trashError, setTrashError] = useState("");
   const [conflicts, setConflicts] = useState<ConflictSummary[]>([]);
+  const unresolvedConflicts = conflicts.filter(conflict => conflict.resolution === null).length;
   const [reloadRequired, setReloadRequired] = useState(false);
   const enqueueSave = useMemo(() => createSaveQueue(), []);
   const [notes, setNotes] = useState<Note[]>([]);
-  const { saveNote, failedSaves, saveError, pendingSaves } = useNoteSaving(setNotes, enqueueSave);
+  const { saveNote, failedSaves, saveError, pendingSaves, rememberSavedNote, replaceSavedNotes } = useNoteSaving(setNotes, enqueueSave);
   const [selectedNoteId, setSelectedNoteId] = useState<number | null>(null);
   const [search, setSearch] = useState("");
   const [selectedCategory, updateSelectedCategory] = useState<NoteFilter>({ kind: "all" });
@@ -149,7 +152,7 @@ function App() {
   async function loadNotes() {
     try {
       const storedNotes = await invoke<Note[]>("get_notes");
-      setNotes(storedNotes);
+      replaceSavedNotes(storedNotes);
 
       if (storedNotes.length > 0) {
         setSelectedNoteId(storedNotes[0].id);
@@ -161,7 +164,10 @@ function App() {
 
   async function refreshImportedNotes() {
     const storedNotes = await invoke<Note[]>("get_notes");
-    // Refresh only newly imported rows: do not overwrite edits or pending saves.
+    // Seed only new rows so this read cannot acknowledge someone else's edits.
+    for (const note of storedNotes) {
+      if (!notes.some(current => current.id === note.id)) rememberSavedNote(note);
+    }
     setNotes((current) => {
       const existing = new Set(current.map((note) => note.id));
       return [...storedNotes.filter((note) => !existing.has(note.id)), ...current];
@@ -171,18 +177,25 @@ function App() {
     setSelectedCategory({ kind: "all" });
   }
 
-  async function refreshFromServer(): Promise<RefreshSummary> {
+  function refreshFromServer() {
+    return updateFromServer(() => invoke<RefreshSummary>("refresh_server_notes"));
+  }
+
+  function syncWithServer() {
+    return updateFromServer(() => invoke<SyncSummary>("sync_server_notes"));
+  }
+
+  async function updateFromServer<T>(operation: () => Promise<T>): Promise<T> {
     return enqueueSave(async () => {
       if (failedSaves.current.size > 0 || reloadRequired) {
-        throw "Close this dialog and retry failed saves or reload local notes before refreshing.";
+        throw "Close this dialog and retry failed saves or reload local notes before continuing.";
       }
       setPendingLink(null);
       try {
-        const summary = await invoke<RefreshSummary>("refresh_server_notes");
+        const summary = await operation();
         const storedNotes = await invoke<Note[]>("get_notes");
-        // Both refresh entry points are modal and the save queue is held, so no edits can race
-        // with this replacement. All pending saves finished before refresh.
-        setNotes(storedNotes);
+        // The modal and save queue keep this replacement from racing with local edits.
+        replaceSavedNotes(storedNotes);
         setSelectedNoteId((current) => current ?? storedNotes[0]?.id ?? null);
         setSearch("");
         setSelectedCategory({ kind: "all" });
@@ -191,7 +204,7 @@ function App() {
       } catch (error) {
         // A transport error can obscure whether the database commit succeeded.
         // Reload before permitting edits, or fail closed to avoid stale saves.
-        try { setNotes(await invoke<Note[]>("get_notes")); }
+        try { replaceSavedNotes(await invoke<Note[]>("get_notes")); }
         catch { setReloadRequired(true); }
         throw error;
       }
@@ -204,10 +217,10 @@ function App() {
       setPendingLink(null);
       try {
         await invoke("resolve_conflict", { id, choice });
-        setNotes(await invoke<Note[]>("get_notes"));
+        replaceSavedNotes(await invoke<Note[]>("get_notes"));
         setConflicts(await invoke<ConflictSummary[]>("list_refresh_conflicts"));
       } catch (error) {
-        try { setNotes(await invoke<Note[]>("get_notes")); }
+        try { replaceSavedNotes(await invoke<Note[]>("get_notes")); }
         catch { setReloadRequired(true); }
         throw error;
       }
@@ -218,7 +231,7 @@ function App() {
     return enqueueSave(async () => {
       if (failedSaves.current.size > 0 || reloadRequired) throw "Close Recovery and retry failed saves or reload before recovering.";
       await invoke("recover_creation", { id, copyId, token });
-      setNotes(await invoke<Note[]>("get_notes"));
+      replaceSavedNotes(await invoke<Note[]>("get_notes"));
     });
   }
 
@@ -246,7 +259,7 @@ function App() {
       async function reloadRestoredData() {
         const restored = await invoke<Note[]>("get_notes");
         const comparisons = await invoke<ConflictSummary[]>("list_refresh_conflicts");
-        setNotes(restored);
+        replaceSavedNotes(restored);
         setSelectedNoteId(restored[0]?.id ?? null);
         setConflicts(comparisons);
         setSearch(""); setSelectedCategory({ kind: "all" });
@@ -271,14 +284,15 @@ function App() {
       try {
         const note = await invoke<Note | null>("import_markdown");
         if (!note) return null;
-        setNotes((current) => [note, ...current.filter((item) => item.id !== note.id)]);
+        rememberSavedNote(note);
+      setNotes((current) => [note, ...current.filter((item) => item.id !== note.id)]);
         setSearch("");
         setSelectedCategory({ kind: "all" });
         setSelectedNoteId(note.id);
         return note.title;
       } catch (error) {
         // An IPC failure can hide a successful insert. Reload, never retry it.
-        try { setNotes(await invoke<Note[]>("get_notes")); }
+        try { replaceSavedNotes(await invoke<Note[]>("get_notes")); }
         catch { setReloadRequired(true); }
         throw error;
       }
@@ -291,9 +305,9 @@ function App() {
       setPendingLink(null);
       try {
         await invoke(createNew ? "create_server_note" : "upload_note", { id });
-        setNotes(await invoke<Note[]>("get_notes"));
+        replaceSavedNotes(await invoke<Note[]>("get_notes"));
       } catch (error) {
-        try { setNotes(await invoke<Note[]>("get_notes")); }
+        try { replaceSavedNotes(await invoke<Note[]>("get_notes")); }
         catch { setReloadRequired(true); }
         throw error;
       }
@@ -332,8 +346,8 @@ function App() {
 
     if (!textarea || !selectedNote) return;
 
-    const start = textarea.selectionStart;
-    const end = textarea.selectionEnd;
+    const start = storedTextOffset(selectedNote.content, textarea.selectionStart);
+    const end = storedTextOffset(selectedNote.content, textarea.selectionEnd);
 
     const selectedText = selectedNote.content.slice(start, end);
 
@@ -349,21 +363,16 @@ function App() {
 
     updateNoteField("content", updatedContent);
 
-    saveNote({
-      ...selectedNote,
-      content: updatedContent,
-    });
-
     requestAnimationFrame(() => {
       textarea.focus();
 
       if (selectedText.length > 0) {
         textarea.setSelectionRange(
-          start + prefix.length,
-          start + prefix.length + selectedText.length,
+          editorTextOffset(updatedContent, start + prefix.length),
+          editorTextOffset(updatedContent, start + prefix.length + selectedText.length),
         );
       } else {
-        const cursorPosition = start + prefix.length;
+        const cursorPosition = editorTextOffset(updatedContent, start + prefix.length);
         textarea.setSelectionRange(
           cursorPosition,
           cursorPosition,
@@ -372,24 +381,13 @@ function App() {
     });
   }
 
-  function formatTable() {
-    const textarea = editorRef.current;
-    if (!textarea || !selectedNote) return;
-    const result = insertMarkdownTable(selectedNote.content, textarea.selectionStart, textarea.selectionEnd);
-    updateNoteField("content", result.content);
-    requestAnimationFrame(() => {
-      textarea.focus();
-      textarea.setSelectionRange(result.selectionStart, result.selectionEnd);
-    });
-  }
-
   function formatLink() {
     const textarea = editorRef.current;
 
     if (!textarea || !selectedNote) return;
 
-    const start = textarea.selectionStart;
-    const end = textarea.selectionEnd;
+    const start = storedTextOffset(selectedNote.content, textarea.selectionStart);
+    const end = storedTextOffset(selectedNote.content, textarea.selectionEnd);
 
     const selectedText = selectedNote.content.slice(start, end);
 
@@ -418,8 +416,8 @@ function App() {
       textarea.focus();
 
       textarea.setSelectionRange(
-        pendingLink.start + 1,
-        pendingLink.start + 1 + pendingLink.text.length,
+        editorTextOffset(updatedContent, pendingLink.start + 1),
+        editorTextOffset(updatedContent, pendingLink.start + 1 + pendingLink.text.length),
       );
     });
   }
@@ -427,12 +425,17 @@ function App() {
   function applyFormatting(transform: (content: string, start: number, end: number) => FormattingResult | null) {
     const editor = editorRef.current;
     if (!editor || !selectedNote) return;
-    const result = transform(selectedNote.content, editor.selectionStart, editor.selectionEnd);
+    const start = storedTextOffset(selectedNote.content, editor.selectionStart);
+    const end = storedTextOffset(selectedNote.content, editor.selectionEnd);
+    const result = transform(selectedNote.content, start, end);
     if (!result) return;
     updateNoteField("content", result.content);
     requestAnimationFrame(() => {
       editor.focus();
-      editor.setSelectionRange(result.selectionStart, result.selectionEnd);
+      editor.setSelectionRange(
+        editorTextOffset(result.content, result.selectionStart),
+        editorTextOffset(result.content, result.selectionEnd),
+      );
     });
   }
 
@@ -487,6 +490,7 @@ function App() {
         favorite: false,
       });
 
+      rememberSavedNote(newNote);
       setNotes((currentNotes) => [newNote, ...currentNotes]);
       setSelectedNoteId(newNote.id);
       setPreviewMode(false);
@@ -532,6 +536,7 @@ function App() {
     await enqueueSave(async () => {
       if (failedSaves.current.size > 0 || reloadRequired) throw "Save your changes successfully before restoring a note.";
       const restored = await invoke<Note>("restore_note", { id });
+      rememberSavedNote(restored);
       setNotes((current) => [restored, ...current.filter((note) => note.id !== id)]);
       setSelectedNoteId(id);
       setSelectedCategory({ kind: "all" });
@@ -563,9 +568,10 @@ function App() {
           </div>
 
           <div className="topbar-actions" role="group" aria-label="Nextcloud synchronization">
+            <button disabled={reloadRequired || syncOpen} onClick={() => setSyncOpen(true)}>Sync with Nextcloud…</button>
             <button disabled={reloadRequired || refreshOpen} title="Refresh from Nextcloud (download only)" onClick={() => setRefreshOpen(true)}>↻ Refresh</button>
             <button disabled={!selectedNote || reloadRequired} onClick={() => { if (selectedNote) setUploadTarget({ id: selectedNote.id, title: selectedNote.title }); }}>Upload selected note…</button>
-            <button onClick={() => setConflictsOpen(true)}>Saved conflicts{conflicts.length > 0 ? ` (${conflicts.length})` : ""}</button>
+            <button onClick={() => setConflictsOpen(true)}>Saved conflicts{unresolvedConflicts > 0 ? ` (${unresolvedConflicts})` : ""}</button>
             <button disabled={reloadRequired} onClick={() => setRecoveryOpen(true)}>Recover uploads…</button>
           </div>
         </div>
@@ -605,6 +611,7 @@ function App() {
       {aboutOpen && <About onClose={() => setAboutOpen(false)} />}
       {settingsOpen && <Settings onClose={() => setSettingsOpen(false)} onImported={refreshImportedNotes} onRefresh={refreshFromServer} />}
       {refreshOpen && <Refresh onClose={() => setRefreshOpen(false)} onRefresh={refreshFromServer} />}
+      {syncOpen && <Sync onClose={() => setSyncOpen(false)} onSync={syncWithServer} />}
       {exportTarget && <Export title={exportTarget.title} onClose={() => setExportTarget(null)} onExport={() => exportNote(exportTarget.id)} />}
       {backupOpen && <Backup onClose={() => setBackupOpen(false)} onBackup={backupLocalData} onRestore={restoreLocalBackup} />}
       {importMarkdownOpen && <ImportMarkdown onClose={() => setImportMarkdownOpen(false)} onImport={importMarkdown} />}
@@ -612,7 +619,7 @@ function App() {
       {recoveryOpen && <Recovery onClose={() => setRecoveryOpen(false)} onRecover={recoverCreation} />}
       {trashOpen && <Trash onClose={() => setTrashOpen(false)} onRestore={restoreNote} />}
       {uploadTarget && <Upload id={uploadTarget.id} title={uploadTarget.title} onClose={() => setUploadTarget(null)} onUpload={(createNew) => uploadNote(uploadTarget.id, createNew)} />}
-      {reloadRequired && <div role="alert">Local notes could not be reloaded after refresh. Editing is paused to protect your notes. <button onClick={() => window.location.reload()}>Reload local notes</button></div>}
+      {reloadRequired && <div role="alert">Local notes could not be reloaded. Editing is paused to protect your notes. <button onClick={() => window.location.reload()}>Reload local notes</button></div>}
 
       {trashError && <p role="alert">{trashError}</p>}
       <div className="workspace" inert={reloadRequired || trashBusy}>
@@ -695,7 +702,7 @@ function App() {
           </div>
 
           {localChangesOnly && <div className="local-changes-help">
-            <p>Local-only notes and changes or sync issues needing review. Uploads still require individual confirmation.</p>
+            <p>Local notes, unsent edits, and sync issues needing review.</p>
             {saveError && <p role="status">Some edits need to be saved before upload.</p>}
             {changesError && <p role="alert">Could not update this list. It may be incomplete. <button onClick={() => setChangesRetry(value => value + 1)}>Retry</button></p>}
             {!changesLoading && !changesError && filteredNotes.length === 0 && <p role="status">{search ? "No local changes match this search." : "No local changes or sync issues found in saved local data. This is not a live server check."}</p>}
@@ -880,7 +887,7 @@ function App() {
                 <button
                   title="Insert table"
                   aria-label="Insert table"
-                  onClick={formatTable}>▦</button>
+                  onClick={() => applyFormatting(insertMarkdownTable)}>▦</button>
 
 
 

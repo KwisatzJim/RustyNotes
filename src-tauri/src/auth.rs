@@ -91,29 +91,22 @@ impl LoginState {
             .await
             .map_err(|_| "Could not read credential storage.".to_string())??
             .ok_or("Please authorize first.")?;
-        let (server, account) = (credentials.server.clone(), credentials.login_name.clone());
-        let pending = tokio::task::spawn_blocking(move || {
-            let db = crate::db::open_database()
-                .map_err(|_| "Could not open local storage.".to_string())?;
-            crate::upload::prepare(&db, &server, &account, id)
-        })
-        .await
-        .map_err(|_| "Could not prepare upload.".to_string())??;
-        let remote = crate::upload::send(
-            client()?,
-            &credentials.server,
-            &credentials.login_name,
-            &credentials.app_password,
-            &pending,
-        )
-        .await?;
-        tokio::task::spawn_blocking(move || {
-            let mut db = crate::db::open_database().map_err(|_| "Server accepted the note, but local storage could not be opened. Refresh before retrying.".to_string())?;
-            crate::upload::finish(&mut db, &credentials.server, &credentials.login_name, &pending, &remote)
-        }).await.map_err(|_| "Local upload confirmation failed. Refresh before retrying.".to_string())?
+        upload_linked_note(client()?, &credentials, id).await
     }
 
     pub(crate) async fn refresh_notes(&self) -> Result<crate::refresh::RefreshSummary, String> {
+        Ok(self.run_notes_refresh(false).await?.refresh)
+    }
+
+    pub(crate) async fn sync_notes(&self) -> Result<crate::refresh::SyncSummary, String> {
+        self.run_notes_refresh(true).await
+    }
+
+    async fn run_notes_refresh(
+        &self,
+        upload_changes: bool,
+    ) -> Result<crate::refresh::SyncSummary, String> {
+        // Hold the same lock through download and upload so the account cannot change.
         let guard = self.0.lock().await;
         if guard.is_some() {
             return Err("Finish or cancel login before refreshing notes.".into());
@@ -124,10 +117,11 @@ impl LoginState {
             .await
             .map_err(|_| "Could not read credential storage.".to_string())??
             .ok_or("No saved credentials. Please authorize first.")?;
+        let client = client()?;
         let notes = tokio::time::timeout(
             Duration::from_secs(120),
             crate::notes_api::download_notes(
-                client()?,
+                client.clone(),
                 &credentials.server,
                 &credentials.login_name,
                 &credentials.app_password,
@@ -135,20 +129,40 @@ impl LoginState {
         )
         .await
         .map_err(|_| "Download timed out. No refresh changes were applied.".to_string())??;
-        tokio::task::spawn_blocking(move || {
+        let (server, account) = (credentials.server.clone(), credentials.login_name.clone());
+        let mut refresh = tokio::task::spawn_blocking(move || {
             let mut connection = crate::db::open_database()
                 .map_err(|_| "Could not open local storage for refresh.".to_string())?;
-            crate::refresh::store_refresh(
-                &mut connection,
-                &credentials.server,
-                &credentials.login_name,
-                &notes,
-            )
+            crate::refresh::store_refresh(&mut connection, &server, &account, &notes)
         })
         .await
         .map_err(|_| {
             "Refresh task failed. Restart to reload local notes before editing.".to_string()
-        })?
+        })??;
+        let candidates = std::mem::take(&mut refresh.upload_candidates);
+        let mut summary = crate::refresh::SyncSummary {
+            refresh,
+            ..Default::default()
+        };
+        if upload_changes {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            for (index, candidate) in candidates.iter().enumerate() {
+                // Finish the current write before stopping so its outcome can be recorded.
+                if Instant::now() >= deadline {
+                    summary.uploads_deferred = candidates.len() - index;
+                    break;
+                }
+                match upload_linked_note(client.clone(), &credentials, candidate.id).await {
+                    Ok(()) => summary.uploaded += 1,
+                    Err(message) => summary.upload_issues.push(crate::refresh::UploadIssue {
+                        id: candidate.id,
+                        title: candidate.title.clone(),
+                        message,
+                    }),
+                }
+            }
+        }
+        Ok(summary)
     }
 
     pub(crate) async fn import_notes(&self) -> Result<crate::import::ImportSummary, String> {
@@ -228,6 +242,7 @@ struct LoginSession {
     last_poll: Option<Instant>,
     // A successful poll can only be consumed once. Retain it if secure storage fails.
     received: Option<Credentials>,
+    browser_exit: Option<crate::browser::LaunchStatus>,
 }
 
 impl LoginSession {
@@ -274,6 +289,38 @@ struct Credentials {
     server: String,
     login_name: String,
     app_password: String,
+}
+
+async fn upload_linked_note(
+    client: Client,
+    credentials: &Credentials,
+    id: i64,
+) -> Result<(), String> {
+    let (server, account) = (credentials.server.clone(), credentials.login_name.clone());
+    let pending = tokio::task::spawn_blocking(move || {
+        let db =
+            crate::db::open_database().map_err(|_| "Could not open local storage.".to_string())?;
+        crate::upload::prepare(&db, &server, &account, id)
+    })
+    .await
+    .map_err(|_| "Could not prepare upload.".to_string())??;
+    let remote = crate::upload::send(
+        client,
+        &credentials.server,
+        &credentials.login_name,
+        &credentials.app_password,
+        &pending,
+    )
+    .await?;
+    let (server, account) = (credentials.server.clone(), credentials.login_name.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut db = crate::db::open_database().map_err(|_| {
+            "Server accepted the note, but local storage could not be opened. Refresh before retrying.".to_string()
+        })?;
+        crate::upload::finish(&mut db, &server, &account, &pending, &remote)
+    })
+    .await
+    .map_err(|_| "Local upload confirmation failed. Refresh before retrying.".to_string())?
 }
 
 #[derive(Serialize)]
@@ -492,7 +539,7 @@ pub async fn begin_login(
     check_status(response.status(), false)?;
     let flow: Flow = read_json(response).await?;
     validate_flow(&base, &flow)?;
-    crate::browser::open(&app, flow.login).await?;
+    let browser_exit = crate::browser::open(&app, flow.login)?;
     *guard = Some(LoginSession {
         server,
         client,
@@ -500,6 +547,7 @@ pub async fn begin_login(
         started,
         last_poll: None,
         received: None,
+        browser_exit,
     });
     Ok(())
 }
@@ -514,6 +562,15 @@ pub async fn poll_login(state: tauri::State<'_, LoginState>) -> Result<Option<St
         return Err("Server address changed. Cancel and start login again.".into());
     }
     if session.received.is_none() {
+        if let Some(mut status) = session.browser_exit.take() {
+            match status.try_recv() {
+                Ok(result) => result?,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    session.browser_exit = Some(status);
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+            }
+        }
         if session.expired() {
             return Err("Login expired after 20 minutes. Cancel and start again.".into());
         }
@@ -634,6 +691,7 @@ mod tests {
             },
             started: Instant::now(),
             last_poll: None,
+            browser_exit: None,
             received: Some(Credentials {
                 server: "https://cloud.example.com/".into(),
                 login_name: "jim".into(),

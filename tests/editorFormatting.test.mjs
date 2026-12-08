@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { insertMarkdownTable } from '../src/editorFormatting.ts';
+import { editorTextOffset, formatHeading, insertMarkdownTable, storedTextOffset } from '../src/editorFormatting.ts';
 
 test('table insertion keeps surrounding text and creates Markdown block spacing', () => {
   const result = insertMarkdownTable('beforeafter', 6, 6);
@@ -33,4 +33,18 @@ test('extracted formatting preserves surrounding text and supports toggling list
     assert.equal(format(result.content, 0, result.content.length).content, original);
     assert.equal(format('', 0, 0), null);
   }
+});
+
+test('formatting uses the selected text after Windows line endings', () => {
+  const content = 'A\r\nB';
+  const start = storedTextOffset(content, 2);
+  const end = storedTextOffset(content, 3);
+  assert.equal(content.slice(start, end), 'B');
+  assert.equal(editorTextOffset(content, start), 2);
+  const result = insertMarkdownTable(content, start, end);
+  assert.match(result.content, /\| B \| Cell 2 \|$/);
+});
+
+test('heading at offset zero formats the first blank line', () => {
+  assert.equal(formatHeading('\nBody', 0).content, '# \nBody');
 });

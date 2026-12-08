@@ -154,6 +154,13 @@ pub async fn refresh_server_notes(
 }
 
 #[tauri::command]
+pub async fn sync_server_notes(
+    state: tauri::State<'_, crate::auth::LoginState>,
+) -> Result<crate::refresh::SyncSummary, String> {
+    state.sync_notes().await
+}
+
+#[tauri::command]
 pub async fn import_server_notes(
     state: tauri::State<'_, crate::auth::LoginState>,
 ) -> Result<crate::import::ImportSummary, String> {

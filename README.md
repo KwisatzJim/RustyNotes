@@ -25,6 +25,7 @@ an automatic background service.
 - Verified local database backups, read-only preview, and explicitly confirmed restore with a safety backup.
 - Nextcloud Login Flow v2 and the official Nextcloud Notes API.
 - Read-only connection checks, initial import, and download-only Refresh.
+- Manual two-way sync for notes already linked to the authorized Nextcloud account.
 - Explicit upload of one selected note, including creation of a new server note.
 - Saved conflict comparisons with keep-local, use-saved-server, and keep-both choices.
 - Per-note sync status and recovery tools for uncertain new-note uploads.
@@ -60,18 +61,20 @@ still follow the operating system's appearance.
 2. Choose **Authorize with Nextcloud** and complete authorization in your browser.
    Enter your normal password on the Nextcloud page, not in RustyNotes.
 3. Run **Check Notes connection**, then **Import server notes (download only)**.
-4. Use **Refresh** on the main screen to download subsequent server changes.
-5. To send a local change, choose **Upload selected note…** and confirm it.
+4. Choose **Sync with Nextcloud…** and then **Sync now** to download server
+   changes and send eligible local edits to linked notes. **Refresh** is download-only.
+5. To create a Nextcloud copy of a local-only note, choose **Upload selected note…**
+   and confirm the upload.
 
 Import skips previously imported notes. Refresh updates unchanged local copies,
 preserves local edits, and saves a comparison when both sides changed differently.
 Resolving a conflict is a local action; it does not automatically upload anything.
 
-There are **no automatic uploads, bulk uploads, or server deletions**. Notes
-missing from the server are retained locally. A server-change check can stop an
-upload; refresh and review the versions before trying again. If an upload outcome
-is uncertain, check Nextcloud and use the recovery workflow rather than repeatedly
-creating the same note.
+Sync runs on demand and checks the latest server version before each upload.
+If both copies changed, open **Saved conflicts** to review them. If the upload
+time limit is reached, run Sync again to continue with the remaining edits. Local Trash
+stays on this computer, and notes missing from the server are retained locally.
+If a new-note upload outcome is uncertain, check Nextcloud and use **Recover uploads…**.
 
 The server needs the Nextcloud Notes app. Existing-note uploads require advertised
 Notes API 1.2 or newer and a usable strong ETag (a server version marker).
@@ -221,6 +224,7 @@ Icon and metadata changes require rebuilding and replacing the old package.
 Use **Back up local data…** in the top toolbar, then **Choose backup destination…**.
 The app waits for pending saves and creates a consistent, verified `.sqlite3`
 snapshot including notes, Trash, settings, saved conflicts, and sync history.
+New backups and pre-restore safety backups must pass the restore limits below.
 Choose a new filename outside the live data folder; existing files are not replaced.
 The backup is **not encrypted** and excludes keyring credentials. Keep it private.
 In the same dialog, **Preview backup…** opens an existing `.sqlite3` backup

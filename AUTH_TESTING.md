@@ -1,10 +1,9 @@
 # Nextcloud authentication test (macOS)
 
-This milestone implements Login Flow v2, a read-only Notes API connection
-check, insert-only import, download-only refresh, local conflict resolution,
-and an explicitly confirmed upload of one existing imported note. There are
-no automatic uploads, bulk uploads, or server deletions. Local-only notes can
-now be explicitly created on the server through a separate confirmation.
+RustyNotes uses Login Flow v2 and supports a read-only connection check,
+insert-only import, download-only refresh, and manual two-way sync for linked
+notes. Use **Upload selected note…** to create a Nextcloud copy of a local-only
+note. Trash is local to this installation.
 
 ## Manual test
 
@@ -14,10 +13,9 @@ now be explicitly created on the server through a separate confirmation.
 4. In your default browser, verify the server address and grant RustyNotes
    access. Enter your normal password only on your Nextcloud login page.
 5. Return to RustyNotes. It polls automatically and should display
-   **Credentials saved for …**. Allow RustyNotes access to Keychain if macOS asks.
+   **Connected as …**. Allow RustyNotes access to Keychain if macOS asks.
 6. Restart the application and reopen Settings. The saved-credentials status
-   should remain. This means credentials exist locally, not that server access
-   has been rechecked or that synchronization is enabled.
+   should remain. Use **Check Notes connection** to verify server access.
 
 ## Read-only Notes connection check
 
@@ -45,7 +43,7 @@ Repeat the import: expect zero added and the previously imported count skipped.
 - Existing local notes are never matched by title or overwritten.
 - Identity is the normalized server address, login name, and remote note ID.
 - Repeated imports **skip** existing copies, even if the server has changed.
-  This protects local edits until conflict-safe synchronization is implemented.
+  Use Refresh or Sync to apply later server edits.
 - Locally deleted imported copies are not resurrected by repeating import.
   Their association is retained locally; no server deletion is sent.
 - Categories, favorites, Markdown and timestamps are copied. The original
@@ -54,6 +52,14 @@ Repeat the import: expect zero added and the previously imported count skipped.
 - Downloads are bounded to 64 MiB, 1,000 pages and two minutes. Exceeding a
   limit aborts without importing any part of the batch.
 - Import and refresh use only GET requests. No automatic import runs.
+
+## Manual two-way sync
+
+Use two disposable notes that are already linked to Nextcloud. Edit one in
+RustyNotes and the other in Nextcloud. In RustyNotes, choose **Sync with
+Nextcloud…** and then **Sync now**. Confirm that both edits reached the other
+side and the summary reports one downloaded update and one confirmed upload.
+Run Sync again without editing either note and expect zero transfers.
 
 ## Safe download-only refresh
 

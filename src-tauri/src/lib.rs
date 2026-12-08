@@ -44,6 +44,7 @@ pub fn run() {
             notes_api::check_notes_connection,
             notes_api::import_server_notes,
             notes_api::refresh_server_notes,
+            notes_api::sync_server_notes,
             refresh::list_refresh_conflicts,
             refresh::get_refresh_conflict,
             resolution::resolve_conflict,

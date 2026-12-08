@@ -1,3 +1,21 @@
+/** Convert between textarea offsets and stored Markdown, which can contain CRLF. */
+export function storedTextOffset(content: string, editorOffset: number): number {
+    let index = 0;
+    for (let offset = 0; offset < editorOffset && index < content.length; offset++) {
+        if (content[index] === "\r" && content[index + 1] === "\n") index++;
+        index++;
+    }
+    return index;
+}
+
+export function editorTextOffset(content: string, storedOffset: number): number {
+    return content.slice(0, storedOffset).replace(/\r\n/g, "\n").length;
+}
+
+function lineStartAt(content: string, offset: number): number {
+    return offset === 0 ? 0 : content.lastIndexOf("\n", offset - 1) + 1;
+}
+
 export interface TextInsertion {
     content: string;
     selectionStart: number;
@@ -25,7 +43,7 @@ export interface FormattingResult {
     selectionEnd: number;
 }
 export function formatHeading(content: string, cursorPosition: number): FormattingResult | null {
-    const lineStart = content.lastIndexOf("\n", cursorPosition - 1) + 1;
+    const lineStart = lineStartAt(content, cursorPosition);
     let lineEnd = content.indexOf("\n", cursorPosition);
     if (lineEnd === -1) {
         lineEnd = content.length;
@@ -48,11 +66,11 @@ export function formatHeading(content: string, cursorPosition: number): Formatti
     const updatedContent = content.slice(0, lineStart) +
         newLine +
         content.slice(lineEnd);
-    const position = cursorPosition + (newLine.length - line.length);
+    const position = Math.max(lineStart, cursorPosition + (newLine.length - line.length));
     return { content: updatedContent, selectionStart: position, selectionEnd: position };
 }
 export function formatBulletedList(content: string, selectionStart: number, selectionEnd: number): FormattingResult | null {
-    const blockStart = content.lastIndexOf("\n", selectionStart - 1) + 1;
+    const blockStart = lineStartAt(content, selectionStart);
     let blockEnd = content.indexOf("\n", selectionEnd);
     if (blockEnd === -1) {
         blockEnd = content.length;
@@ -79,7 +97,7 @@ export function formatBulletedList(content: string, selectionStart: number, sele
     return { content: updatedContent, selectionStart: Math.max(0, selectionStart + difference), selectionEnd: Math.max(0, selectionEnd + difference) };
 }
 export function formatNumberedList(content: string, selectionStart: number, selectionEnd: number): FormattingResult | null {
-    const blockStart = content.lastIndexOf("\n", selectionStart - 1) + 1;
+    const blockStart = lineStartAt(content, selectionStart);
     let blockEnd = content.indexOf("\n", selectionEnd);
     if (blockEnd === -1) {
         blockEnd = content.length;
@@ -109,7 +127,7 @@ export function formatNumberedList(content: string, selectionStart: number, sele
     return { content: updatedContent, selectionStart: Math.max(0, selectionStart + difference), selectionEnd: Math.max(0, selectionEnd + difference) };
 }
 export function formatChecklist(content: string, selectionStart: number, selectionEnd: number): FormattingResult | null {
-    const blockStart = content.lastIndexOf("\n", selectionStart - 1) + 1;
+    const blockStart = lineStartAt(content, selectionStart);
     let blockEnd = content.indexOf("\n", selectionEnd);
     if (blockEnd === -1) {
         blockEnd = content.length;

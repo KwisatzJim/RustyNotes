@@ -7,5 +7,11 @@ export interface RefreshSummary {
   locally_deleted: number;
   server_missing: number;
 }
+export interface SyncSummary {
+  refresh: RefreshSummary;
+  uploaded: number;
+  uploads_deferred: number;
+  upload_issues: { id: number; title: string; message: string }[];
+}
 export interface ConflictSummary { id: number; local_id: number; title: string; resolution: string | null }
 export type ResolutionChoice = "keep_local" | "use_server" | "keep_both";

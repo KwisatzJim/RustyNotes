@@ -171,7 +171,7 @@ export function Settings({ onClose, onImported, onRefresh }: { onClose: () => vo
           }} />
         <p id="server-url-help">Use your HTTPS base address, including a subfolder if needed (for example /nextcloud). Do not enter a password or a Notes-page URL.</p>
         {error && <p role="alert">{error}</p>}
-        <p role="status">{loading ? "Loading…" : loginState === "connected" ? `Credentials saved for ${loginName}. Note synchronization is not enabled yet.` : loginState === "starting" ? "Contacting your Nextcloud server…" : loginState === "checking" ? "Checking authorization…" : loginState === "waiting" ? "Finish authorizing RustyNotes in your browser. This window checks automatically." : saved ? "Address saved locally. Ready to authorize." : "Save or authorize this server. No note synchronization occurs yet."}</p>
+        <p role="status">{loading ? "Loading…" : loginState === "connected" ? `Connected as ${loginName}.` : loginState === "starting" ? "Contacting your Nextcloud server…" : loginState === "checking" ? "Checking authorization…" : loginState === "waiting" ? "Finish authorizing RustyNotes in your browser. This window checks automatically." : saved ? "Address saved locally. Ready to authorize." : "Save or authorize this server. No note synchronization occurs yet."}</p>
         {!loading && loginState !== "waiting" && loginState !== "checking" && (
           <button className="connect-button" type="button" disabled={saving || networkBusy || loginState === "starting" || !serverUrl.trim()} onClick={() => void beginLogin()}>
             {loginState === "starting" ? "Starting…" : loginState === "connected" ? "Authorize again" : "Authorize with Nextcloud"}

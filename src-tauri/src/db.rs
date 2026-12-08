@@ -154,60 +154,35 @@ pub fn create_note(title: &str, content: &str, category: &str) -> Result<Note> {
     })
 }
 
-pub fn update_note(
-    id: i64,
-    title: &str,
-    content: &str,
-    category: &str,
-    favorite: bool,
-) -> Result<Note> {
-    let connection = open_database()?;
-
-    update_note_in(&connection, id, title, content, category, favorite)
+pub fn update_note(note: Note, expected: Note) -> Result<Note> {
+    update_note_in(&open_database()?, note, &expected)
 }
 
-fn update_note_in(
-    connection: &Connection,
-    id: i64,
-    title: &str,
-    content: &str,
-    category: &str,
-    favorite: bool,
-) -> Result<Note> {
-    let modified_at = chrono::Utc::now().timestamp();
-
+fn update_note_in(connection: &Connection, mut note: Note, expected: &Note) -> Result<Note> {
+    if note.id != expected.id {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    note.modified_at = chrono::Utc::now().timestamp();
     let updated = connection.execute(
-        r#"
-        UPDATE notes
-        SET
-            title = ?1,
-            content = ?2,
-            category = ?3,
-            favorite = ?4,
-            modified_at = ?5
-        WHERE id = ?6
-        "#,
+        "UPDATE notes SET title=?1, content=?2, category=?3, favorite=?4, modified_at=?5
+         WHERE id=?6 AND title=?7 AND content=?8 AND category=?9 AND favorite=?10",
         (
-            title,
-            content,
-            category,
-            if favorite { 1 } else { 0 },
-            modified_at,
-            id,
+            &note.title,
+            &note.content,
+            &note.category,
+            note.favorite,
+            note.modified_at,
+            note.id,
+            &expected.title,
+            &expected.content,
+            &expected.category,
+            expected.favorite,
         ),
     )?;
     if updated != 1 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
-
-    Ok(Note {
-        id,
-        title: title.to_string(),
-        content: content.to_string(),
-        category: category.to_string(),
-        favorite,
-        modified_at,
-    })
+    Ok(note)
 }
 
 pub fn delete_note(id: i64) -> Result<()> {
@@ -227,12 +202,23 @@ mod path_tests {
         );
     }
 
+    fn trial_note(id: i64) -> Note {
+        Note {
+            id,
+            title: "one".into(),
+            content: "old".into(),
+            category: "Personal".into(),
+            favorite: false,
+            modified_at: 0,
+        }
+    }
+
     #[test]
     fn updating_missing_note_returns_an_error() {
         let connection = Connection::open_in_memory().unwrap();
         initialize_database(&connection).unwrap();
         assert!(matches!(
-            update_note_in(&connection, 99, "missing", "text", "Personal", false),
+            update_note_in(&connection, trial_note(99), &trial_note(99)),
             Err(rusqlite::Error::QueryReturnedNoRows)
         ));
         assert_eq!(
@@ -251,7 +237,19 @@ mod path_tests {
             "INSERT INTO notes(id,title,content,category,favorite,modified_at) VALUES(1,'one','old','Personal',0,0),(2,'two','keep','Work',0,0)",
             [],
         ).unwrap();
-        let updated = update_note_in(&connection, 1, "one changed", "new", "Work", true).unwrap();
+        let expected = trial_note(1);
+        let changed = Note {
+            title: "one changed".into(),
+            content: "new".into(),
+            category: "Work".into(),
+            favorite: true,
+            ..expected.clone()
+        };
+        let updated = update_note_in(&connection, changed, &expected).unwrap();
+        assert!(matches!(
+            update_note_in(&connection, expected.clone(), &expected),
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        ));
         assert_eq!(
             (
                 updated.id,

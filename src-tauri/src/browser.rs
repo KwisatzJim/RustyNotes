@@ -23,7 +23,25 @@ fn host_browser_command(
     Ok(command)
 }
 
-pub(crate) async fn open(app: &tauri::AppHandle, url: String) -> Result<(), String> {
+pub(crate) type LaunchStatus = tokio::sync::oneshot::Receiver<Result<(), String>>;
+
+#[cfg(any(target_os = "linux", test))]
+fn launch(mut command: std::process::Command) -> Result<LaunchStatus, String> {
+    let mut child = command.spawn().map_err(|_| {
+        "Could not run /usr/bin/xdg-open. Install xdg-utils and set a default browser.".to_string()
+    })?;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let result = match child.wait() {
+            Ok(status) if status.success() => Ok(()),
+            _ => Err("The system browser launcher failed. Check your default browser in System Settings, then try again.".into()),
+        };
+        let _ = send.send(result);
+    });
+    Ok(receive)
+}
+
+pub(crate) fn open(app: &tauri::AppHandle, url: String) -> Result<Option<LaunchStatus>, String> {
     #[cfg(target_os = "linux")]
     if let Some(appdir) = std::env::var_os("APPDIR") {
         let path =
@@ -33,22 +51,12 @@ pub(crate) async fn open(app: &tauri::AppHandle, url: String) -> Result<(), Stri
         command
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let status = tokio::task::spawn_blocking(move || command.status())
-            .await
-            .map_err(|_| "Could not launch your browser.".to_string())?
-            .map_err(|_| {
-                "Could not run /usr/bin/xdg-open. Install xdg-utils and set a default browser."
-                    .to_string()
-            })?;
-        return if status.success() {
-            Ok(())
-        } else {
-            Err("The system browser launcher failed. Check your default browser in System Settings, then try again.".into())
-        };
+        return launch(command).map(Some);
     }
     use tauri_plugin_opener::OpenerExt;
     app.opener()
         .open_url(url, None::<&str>)
+        .map(|_| None)
         .map_err(|_| "Could not open your browser. Please try again.".to_string())
 }
 
@@ -56,6 +64,34 @@ pub(crate) async fn open(app: &tauri::AppHandle, url: String) -> Result<(), Stri
 mod tests {
     use super::*;
     use std::{ffi::OsStr, path::Path};
+
+    #[tokio::test]
+    async fn launcher_returns_while_browser_is_running() {
+        let directory = tempfile::tempdir().unwrap();
+        let release = directory.path().join("release");
+        let mut command = std::process::Command::new("/bin/sh");
+        // Simulate a browser that stays open until the test releases it.
+        command.args([
+            "-c",
+            "for i in 1 2 3 4 5; do test -e \"$1\" && exit 0; sleep 1; done; exit 1",
+            "launcher",
+        ]);
+        command.arg(&release);
+        let mut status = launch(command).unwrap();
+        let pending = status.try_recv();
+        std::fs::write(&release, []).unwrap();
+        assert!(matches!(
+            pending,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), status)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+    }
 
     #[test]
     fn host_launcher_preserves_url_and_removes_appimage_environment() {

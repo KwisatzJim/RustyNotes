@@ -266,7 +266,10 @@ mod tests {
     fn older_comparison_is_rejected_and_archived_when_latest_resolves() {
         let mut db = setup();
         refresh(&mut db, "new server");
-        assert!(apply(&mut db, 1, Choice::UseServer).is_err());
+        assert_eq!(
+            apply(&mut db, 1, Choice::UseServer).unwrap().action,
+            "superseded"
+        );
         apply(&mut db, 2, Choice::UseServer).unwrap();
         assert_eq!(content(&db), "new server");
         assert_eq!(
@@ -289,11 +292,31 @@ mod tests {
         }
     }
     #[test]
-    fn changed_baseline_rejects_outdated_comparison() {
+    fn convergence_archives_conflict_and_allows_future_upload() {
         let mut db = setup();
         refresh(&mut db, "local");
-        assert!(apply(&mut db, 1, Choice::UseServer).is_err());
+        assert_eq!(
+            apply(&mut db, 1, Choice::UseServer).unwrap().action,
+            "superseded"
+        );
         assert_eq!(content(&db), "local");
+        db.execute("UPDATE notes SET content='later'", []).unwrap();
+        assert_eq!(refresh(&mut db, "local").upload_candidates.len(), 1);
+        assert!(crate::upload::prepare(&db, "https://cloud/", "jim", 1).is_ok());
+    }
+    #[test]
+    fn returning_to_earlier_pair_creates_a_resolvable_current_comparison() {
+        let mut db = setup();
+        db.execute("UPDATE notes SET content='different local'", [])
+            .unwrap();
+        refresh(&mut db, "server");
+        db.execute("UPDATE notes SET content='local'", []).unwrap();
+        refresh(&mut db, "server");
+        assert_eq!(count(&db, "refresh_conflicts"), 3);
+        assert_eq!(
+            apply(&mut db, 3, Choice::KeepLocal).unwrap().action,
+            "keep_local"
+        );
     }
     #[test]
     fn recurring_conflicting_pair_gets_new_unresolved_history_entry() {

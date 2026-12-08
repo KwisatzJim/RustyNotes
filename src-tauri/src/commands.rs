@@ -15,7 +15,11 @@ pub fn get_build_info() -> BuildInfo {
         version: env!("CARGO_PKG_VERSION"),
         operating_system: std::env::consts::OS,
         architecture: std::env::consts::ARCH,
-        profile: if cfg!(debug_assertions) { "debug" } else { "release" },
+        profile: if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
     }
 }
 
@@ -30,14 +34,11 @@ pub fn create_note(title: String, content: String, category: String) -> Result<N
 }
 
 #[command]
-pub fn update_note(
-    id: i64,
-    title: String,
-    content: String,
-    category: String,
-    favorite: bool,
-) -> Result<Note, String> {
-    db::update_note(id, &title, &content, &category, favorite).map_err(|error| error.to_string())
+pub fn update_note(note: Note, expected: Note) -> Result<Note, String> {
+    db::update_note(note, expected).map_err(|error| match error {
+        rusqlite::Error::QueryReturnedNoRows => "This note changed in another RustyNotes window or was moved to Trash. Your edits are still in the editor. Copy them before reloading RustyNotes.".into(),
+        _ => "Save failed. Your edits remain in the editor. Retry before closing.".into(),
+    })
 }
 
 #[command]

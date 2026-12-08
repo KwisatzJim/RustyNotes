@@ -8,7 +8,7 @@ use std::{
 };
 use tauri_plugin_dialog::DialogExt;
 
-const MAX_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_NOTE_ROWS: i64 = 50_000;
 const MAX_ROWS_PER_TABLE: i64 = 100_000;
 const MAX_TEXT_VALUE_BYTES: i64 = 8 * 1024 * 1024;
@@ -200,7 +200,7 @@ pub(crate) fn validate(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn validate_restore_limits(db: &Connection) -> Result<(), String> {
+pub(crate) fn validate_restore_limits(db: &Connection) -> Result<(), String> {
     validate_restore_limits_with(
         db,
         MAX_NOTE_ROWS,
@@ -245,7 +245,7 @@ fn validate_restore_limits_with(
         for field in *fields {
             let (largest, subtotal): (i64, i64) = db
                 .query_row(
-                    &format!("SELECT coalesce(max(length(\"{field}\")),0), coalesce(sum(length(\"{field}\")),0) FROM \"{table}\""),
+                    &format!("SELECT coalesce(max(length(CAST(\"{field}\" AS BLOB))),0), coalesce(sum(length(CAST(\"{field}\" AS BLOB))),0) FROM \"{table}\""),
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )

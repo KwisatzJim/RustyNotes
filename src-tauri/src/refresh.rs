@@ -1,4 +1,4 @@
-//! Three-way, download-only refresh. Never deletes notes or overwrites local edits.
+//! Three-way refresh that preserves local edits and identifies upload candidates.
 use crate::{db::Note, notes_api::RemoteNote};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
@@ -13,6 +13,28 @@ pub struct RefreshSummary {
     pub unchanged: usize,
     pub locally_deleted: usize,
     pub server_missing: usize,
+    #[serde(skip)]
+    pub(crate) upload_candidates: Vec<UploadCandidate>,
+}
+
+pub(crate) struct UploadCandidate {
+    pub(crate) id: i64,
+    pub(crate) title: String,
+}
+
+#[derive(Default, Serialize)]
+pub struct SyncSummary {
+    pub(crate) refresh: RefreshSummary,
+    pub(crate) uploaded: usize,
+    pub(crate) uploads_deferred: usize,
+    pub(crate) upload_issues: Vec<UploadIssue>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct UploadIssue {
+    pub(crate) id: i64,
+    pub(crate) title: String,
+    pub(crate) message: String,
 }
 
 fn key(title: &str, content: &str, category: &str, favorite: bool) -> String {
@@ -21,6 +43,30 @@ fn key(title: &str, content: &str, category: &str, favorite: bool) -> String {
 }
 fn remote_key(note: &RemoteNote) -> String {
     key(&note.title, &note.content, &note.category, note.favorite)
+}
+
+fn archive_conflicts(db: &Connection, local_id: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO conflict_resolutions(conflict_id,action)
+         SELECT id,'superseded' FROM refresh_conflicts WHERE local_id=?1
+         ON CONFLICT(conflict_id) DO NOTHING",
+        [local_id],
+    )?;
+    Ok(())
+}
+
+fn comparison_key(db: &Connection, local_id: i64, local_key: &str) -> rusqlite::Result<String> {
+    let generation: i64 = db.query_row(
+        "SELECT COALESCE(MAX(r.conflict_id),0) FROM conflict_resolutions r
+         JOIN refresh_conflicts c ON c.id=r.conflict_id WHERE c.local_id=?1",
+        [local_id],
+        |r| r.get(0),
+    )?;
+    Ok(if generation == 0 {
+        local_key.to_owned()
+    } else {
+        serde_json::json!([local_key, generation]).to_string()
+    })
 }
 
 fn apply(
@@ -94,23 +140,37 @@ fn apply(
                 (&remote.title,&remote.content,&remote.category,remote.favorite,remote.modified,local_id))?;
             summary.updated += 1;
         } else if server_key == base_key {
+            archive_conflicts(&tx, local_id)?;
             summary.local_preserved += 1;
+            summary.upload_candidates.push(UploadCandidate {
+                id: local_id,
+                title: local.title,
+            });
             continue;
         } else {
-            // A previously resolved pair may recur later. Give each resolution
-            // generation its own deduplication key while retaining all history.
-            let generation: i64 = tx.query_row("SELECT COALESCE(MAX(r.conflict_id),0) FROM conflict_resolutions r JOIN refresh_conflicts c ON c.id=r.conflict_id WHERE c.local_id=?1", [local_id], |r|r.get(0))?;
-            let local_key = if generation == 0 {
-                local_key
-            } else {
-                serde_json::json!([local_key, generation]).to_string()
-            };
-            tx.execute("INSERT INTO refresh_conflicts (local_id,base_snapshot,local_snapshot,server_snapshot,local_key,server_key)
-                VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(local_id,local_key,server_key) DO NOTHING",
-                (local_id, &baseline, serde_json::to_string(&local)?, &remote_snapshot, local_key, server_key))?;
+            let current: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT c.local_key,c.server_key FROM refresh_conflicts c
+                 LEFT JOIN conflict_resolutions r ON r.conflict_id=c.id
+                 WHERE c.local_id=?1 AND r.conflict_id IS NULL ORDER BY c.id DESC LIMIT 1",
+                    [local_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let key = comparison_key(&tx, local_id, &local_key)?;
+            if current.as_ref() != Some(&(key, server_key.clone())) {
+                archive_conflicts(&tx, local_id)?;
+                let key = comparison_key(&tx, local_id, &local_key)?;
+                tx.execute(
+                    "INSERT INTO refresh_conflicts (local_id,base_snapshot,local_snapshot,server_snapshot,local_key,server_key)
+                     VALUES (?1,?2,?3,?4,?5,?6)",
+                    (local_id, &baseline, serde_json::to_string(&local)?, &remote_snapshot, key, server_key),
+                )?;
+            }
             summary.conflicts += 1;
             continue;
         }
+        archive_conflicts(&tx, local_id)?;
         // Only advance the common baseline after adopting/converging versions.
         tx.execute(
             "UPDATE imported_notes SET original_snapshot=?1 WHERE local_id=?2",
@@ -258,6 +318,58 @@ mod tests {
         assert_eq!(refresh(&mut db, "base").local_preserved, 1);
         assert_eq!(content(&db), "local edit");
         assert_eq!(conflict_count(&db), 0);
+    }
+    #[test]
+    fn sync_candidates_include_only_linked_local_edits_with_an_unchanged_server_copy() {
+        let mut db = setup();
+        let note = |id, content| RemoteNote {
+            id,
+            ..remote(content)
+        };
+        crate::import::store_batch(
+            &mut db,
+            "https://cloud/",
+            "jim",
+            &[
+                note(2, "base"),
+                note(3, "base"),
+                note(4, "base"),
+                note(5, "base"),
+            ],
+        )
+        .unwrap();
+        db.execute_batch(
+            "UPDATE notes SET content='local edit' WHERE id IN (1,3,4);
+             DELETE FROM notes WHERE id=5;
+             INSERT INTO notes(title,content,modified_at) VALUES ('Unlinked','local only',1);",
+        )
+        .unwrap();
+
+        let summary = store_refresh(
+            &mut db,
+            "https://cloud/",
+            "jim",
+            &[
+                note(1, "base"),
+                note(2, "server edit"),
+                note(3, "conflicting server edit"),
+                note(5, "base"),
+                note(6, "new server note"),
+            ],
+        )
+        .unwrap();
+        let candidates: Vec<_> = summary
+            .upload_candidates
+            .iter()
+            .map(|note| note.id)
+            .collect();
+        assert_eq!(candidates, vec![1]);
+        assert_eq!(
+            (summary.added, summary.updated, summary.conflicts),
+            (1, 1, 1)
+        );
+        assert_eq!((summary.server_missing, summary.locally_deleted), (1, 1));
+        assert_eq!(content(&db), "local edit");
     }
     #[test]
     fn both_changed_preserves_both_and_repeat_does_not_duplicate_conflict() {
