@@ -125,7 +125,7 @@ Keep the AppImage in that location; rerun the installer if its filename changes.
 
 Open RustyNotes from **Applications**. On **COSMIC**, if the dock still shows an
 old or generic icon, save your work, log out, and log back in to reload the dock's
-cached launcher settings. This was needed on Hopper after the launcher change.
+cached launcher settings.
 
 ### Development setup
 
