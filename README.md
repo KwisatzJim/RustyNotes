@@ -106,27 +106,6 @@ implementation, even though Windows icon assets are included.
 
 ## Build and run from source
 
-### Register an AppImage in the Linux Applications menu
-
-With Python 3 installed, run this from a downloaded or cloned RustyNotes source
-folder, as your normal user (no `sudo`):
-
-```bash
-python3 scripts/install-linux-launcher.py "$HOME/Applications/RustyNotes_0.1.4_amd64.AppImage"
-```
-
-Use the path to your own trusted RustyNotes AppImage. The script installs the
-project icon and a personal launcher, makes the AppImage executable for you,
-and includes `StartupWMClass=Rustynotes` for window matching. Existing personal
-launcher/icon files are backed up under
-`${XDG_DATA_HOME:-$HOME/.local/share}/RustyNotes/launcher-backups/` before replacement.
-It does not run or move the AppImage, change system launchers, or access notes.
-Keep the AppImage in that location; rerun the installer if its filename changes.
-
-Open RustyNotes from **Applications**. On **COSMIC**, if the dock still shows an
-old or generic icon, save your work, log out, and log back in to reload the dock's
-cached launcher settings.
-
 ### Development setup
 
 Install Rust and Cargo through rustup, Node.js with npm, and the
@@ -173,6 +152,27 @@ GitHub Actions runs the frontend checks on Ubuntu and the Rust suite on both
 Ubuntu 24.04 and macOS after pushes and pull requests. CI uses only fixture data;
 it does not receive Nextcloud credentials or contact a notes server.
 
+### Register an AppImage in the Linux Applications menu
+
+With Python 3 installed, run this from a downloaded or cloned RustyNotes source
+folder, as your normal user (no `sudo`):
+
+```bash
+python3 scripts/install-linux-launcher.py "$HOME/Applications/RustyNotes_0.1.4_amd64.AppImage"
+```
+
+Use the path to your own trusted RustyNotes AppImage. The script installs the
+project icon and a personal launcher, makes the AppImage executable for you,
+and includes `StartupWMClass=Rustynotes` for window matching. Existing personal
+launcher/icon files are backed up under
+`${XDG_DATA_HOME:-$HOME/.local/share}/RustyNotes/launcher-backups/` before replacement.
+It does not run or move the AppImage, change system launchers, or access notes.
+Keep the AppImage in that location; rerun the installer if its filename changes.
+
+Open RustyNotes from **Applications**. On **COSMIC**, if the dock still shows an
+old or generic icon, save your work, log out, and log back in to reload the dock's
+cached launcher settings.
+
 ## Build desktop packages
 
 On Ubuntu, build a Debian package with:
@@ -214,10 +214,9 @@ On macOS, a local application bundle can be built with:
 npm run tauri build -- --bundles app
 ```
 
-Output: `src-tauri/target/release/bundle/macos/`. This does not establish Developer ID
-signing or notarization. The locked source dependencies have been reviewed in
-[LICENSE_AUDIT.md](LICENSE_AUDIT.md); final binary notice generation, an Ubuntu
-AppImage library audit, and AppStream metadata remain release-preparation work.
+Output: `src-tauri/target/release/bundle/macos/`. Developer ID signing and
+notarization require separate steps. See [LICENSE_AUDIT.md](LICENSE_AUDIT.md)
+for the locked source dependency review.
 
 The custom notebook icon is generated from [an editable SVG](src-tauri/icons/source.svg).
 Icon and metadata changes require rebuilding and replacing the old package.
