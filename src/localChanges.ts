@@ -13,3 +13,21 @@ export function localChangeLabel(kind: LocalChange["kind"] | undefined): string 
     default: return "Sync status needs review";
   }
 }
+
+export function mergeLocalChangeRequest(
+  pending: { ids: number[] | null } | null,
+  changed: number[] | null,
+): { ids: number[] | null } {
+  if (changed === null || pending?.ids === null) return { ids: null };
+  return { ids: [...new Set([...(pending?.ids ?? []), ...changed])] };
+}
+
+export function applyLocalChanges(
+  previous: LocalChange[],
+  checked: number[] | null,
+  updates: LocalChange[],
+): LocalChange[] {
+  if (checked === null) return updates;
+  const checkedIds = new Set(checked);
+  return [...previous.filter(change => !checkedIds.has(change.id)), ...updates];
+}

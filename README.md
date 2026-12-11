@@ -17,7 +17,7 @@ opt-in and runs while RustyNotes is open.
 - Plain Markdown editing with formatting controls, including links and lists.
 - Live formatted Markdown alongside the source editor, plus a full Preview with clickable links and on-demand HTTPS images.
 - Search, categories, and favorites.
-- A **Local changes** sidebar filter for local-only notes, edits, conflicts, and uncertain or unknown sync status.
+- A **Local changes** sidebar filter for local-only notes, edits, conflicts, and uncertain or unknown sync status. The filter checks saved local state when opened and refreshes affected notes after edits.
 - Light and dark themes with a remembered top-toolbar toggle.
 - Markdown file import and export using native file dialogs.
 - Local Trash with restore and individually confirmed Nextcloud deletions.
@@ -134,6 +134,10 @@ npm run tauri dev
 For later launches, use `npm run tauri dev`; reinstall JavaScript dependencies
 when the dependency files change, not before every launch. `npm run dev` alone
 starts only the web frontend and cannot exercise the native database or keyring.
+
+### Closing with pending edits
+
+Closing the main window or quitting waits for queued local saves. If a save fails, choose **Retry Saves**, **Keep Open**, or **Discard Unsaved Edits and Close**. Keeping the window open retains the text so you can retry or copy it.
 
 ### Automated checks
 

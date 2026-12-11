@@ -24,17 +24,21 @@ fn read(db: &mut Connection, id: i64) -> Result<Status, String> {
     let tx = db
         .transaction()
         .map_err(|_| "Could not read sync status.".to_string())?;
-    read_snapshot(&tx, id)
+    read_snapshot(&tx, id)?.ok_or_else(|| "Note not found.".into())
 }
 
-fn read_snapshot(tx: &Connection, id: i64) -> Result<Status, String> {
-    let (title, content, category, favorite): (String, String, String, bool) = tx
+fn read_snapshot(tx: &Connection, id: i64) -> Result<Option<Status>, String> {
+    let note: Option<(String, String, String, bool)> = tx
         .query_row(
             "SELECT title,content,category,favorite FROM notes WHERE id=?1",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
-        .map_err(|_| "Note not found.".to_string())?;
+        .optional()
+        .map_err(|_| "Could not read note fields.".to_string())?;
+    let Some((title, content, category, favorite)) = note else {
+        return Ok(None);
+    };
     let recovery: Option<(String, String)> = tx
         .query_row(
             "SELECT server,account FROM note_creation_attempts WHERE local_id=?1 AND completed=0",
@@ -44,19 +48,19 @@ fn read_snapshot(tx: &Connection, id: i64) -> Result<Status, String> {
         .optional()
         .map_err(|_| "Could not check interrupted uploads.".to_string())?;
     if let Some((server, account)) = recovery {
-        return Ok(Status {
+        return Ok(Some(Status {
             kind: Kind::RecoveryNeeded,
             server: Some(server),
             account: Some(account),
-        });
+        }));
     }
     let mapping:Option<(String,String,i64,String)>=tx.query_row("SELECT server,account,remote_id,original_snapshot FROM imported_notes WHERE local_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|_| "Could not read the server association.".to_string())?;
     let Some((server, account, remote_id, snapshot)) = mapping else {
-        return Ok(Status {
+        return Ok(Some(Status {
             kind: Kind::LocalOnly,
             server: None,
             account: None,
-        });
+        }));
     };
     let conflict:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM refresh_conflicts c LEFT JOIN conflict_resolutions r ON r.conflict_id=c.id WHERE c.local_id=?1 AND r.conflict_id IS NULL)",[id],|r|r.get(0)).map_err(|_| "Could not check saved conflicts.".to_string())?;
     let kind = if conflict {
@@ -77,11 +81,11 @@ fn read_snapshot(tx: &Connection, id: i64) -> Result<Status, String> {
             Kind::LocalChanges
         }
     };
-    Ok(Status {
+    Ok(Some(Status {
         kind,
         server: Some(server),
         account: Some(account),
-    })
+    }))
 }
 
 #[derive(Serialize)]
@@ -91,29 +95,39 @@ pub struct LocalChange {
     kind: Option<Kind>,
 }
 
-fn local_changes(db: &mut Connection) -> Result<Vec<LocalChange>, String> {
+fn local_changes(
+    db: &mut Connection,
+    requested: Option<Vec<i64>>,
+) -> Result<Vec<LocalChange>, String> {
     let tx = db
         .transaction()
         .map_err(|_| "Could not read local changes.")?;
-    let ids: Vec<i64> = tx
-        .prepare("SELECT id FROM notes ORDER BY id")
-        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
-        .map_err(|_| "Could not list local notes.")?;
+    let ids: Vec<i64> = if let Some(mut requested) = requested {
+        requested.sort_unstable();
+        requested.dedup();
+        requested
+    } else {
+        tx.prepare("SELECT id FROM notes ORDER BY id")
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+            .map_err(|_| "Could not list local notes.")?
+    };
     let mut result = Vec::new();
     for id in ids {
-        let kind = read_snapshot(&tx, id).ok().map(|s| s.kind);
-        if kind != Some(Kind::MatchesSnapshot) {
-            result.push(LocalChange { id, kind });
-        }
+        let kind = match read_snapshot(&tx, id) {
+            Ok(Some(status)) if status.kind != Kind::MatchesSnapshot => Some(status.kind),
+            Ok(_) => continue,
+            Err(_) => None,
+        };
+        result.push(LocalChange { id, kind });
     }
     Ok(result)
 }
 
 #[tauri::command]
-pub async fn list_local_changes() -> Result<Vec<LocalChange>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+pub async fn list_local_changes(ids: Option<Vec<i64>>) -> Result<Vec<LocalChange>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
         let mut db = crate::db::open_database().map_err(|_| "Could not open local storage.")?;
-        local_changes(&mut db)
+        local_changes(&mut db, ids)
     })
     .await
     .map_err(|_| "Could not check local changes.".to_string())?
@@ -131,28 +145,46 @@ mod tests {
     #[test]
     fn filter_includes_local_edits_and_unknowns_but_not_matching_or_trashed_notes() {
         let mut db = setup();
-        assert!(local_changes(&mut db).unwrap().is_empty());
+        assert!(local_changes(&mut db, None).unwrap().is_empty());
         db.execute(
             "INSERT INTO notes(title,content,modified_at) VALUES('new','text',1)",
             [],
         )
         .unwrap();
-        let changes = local_changes(&mut db).unwrap();
+        let changes = local_changes(&mut db, None).unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].id, 2);
         assert_eq!(changes[0].kind, Some(Kind::LocalOnly));
         db.execute("UPDATE notes SET favorite=1 WHERE id=1", [])
             .unwrap();
         assert_eq!(
-            local_changes(&mut db).unwrap()[0].kind,
+            local_changes(&mut db, None).unwrap()[0].kind,
             Some(Kind::LocalChanges)
         );
         db.execute("UPDATE imported_notes SET original_snapshot='broken'", [])
             .unwrap();
-        assert_eq!(local_changes(&mut db).unwrap()[0].kind, None);
+        assert_eq!(local_changes(&mut db, None).unwrap()[0].kind, None);
         db.execute_batch("INSERT INTO trashed_notes SELECT * FROM notes WHERE id=2; DELETE FROM notes WHERE id=2;").unwrap();
-        assert_eq!(local_changes(&mut db).unwrap().len(), 1);
+        assert_eq!(local_changes(&mut db, None).unwrap().len(), 1);
     }
+    #[test]
+    fn targeted_filter_ignores_unrequested_duplicate_and_trashed_ids() {
+        let mut db = setup();
+        db.execute_batch(
+            "UPDATE notes SET content='edited' WHERE id=1;
+             INSERT INTO notes(title,content,modified_at) VALUES('other','unrequested',1);
+             INSERT INTO notes(title,content,modified_at) VALUES('trash','deleted',1);
+             INSERT INTO trashed_notes SELECT * FROM notes WHERE id=3;
+             DELETE FROM notes WHERE id=3;",
+        )
+        .unwrap();
+        let changes = local_changes(&mut db, Some(vec![3, 1, 1, 999])).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].id, 1);
+        assert_eq!(changes[0].kind, Some(Kind::LocalChanges));
+        assert_eq!(local_changes(&mut db, None).unwrap().len(), 2);
+    }
+
     #[test]
     fn filter_includes_conflicts_and_interrupted_uploads() {
         let mut db = setup();
@@ -161,7 +193,7 @@ mod tests {
         server.content = "server".into();
         crate::refresh::store_refresh(&mut db, "https://cloud/", "jim", &[server]).unwrap();
         assert_eq!(
-            local_changes(&mut db).unwrap()[0].kind,
+            local_changes(&mut db, None).unwrap()[0].kind,
             Some(Kind::ConflictSaved)
         );
         db.execute(
@@ -171,7 +203,7 @@ mod tests {
         .unwrap();
         crate::create_remote::begin(&mut db, "https://cloud/", "jim", 2).unwrap();
         assert_eq!(
-            local_changes(&mut db).unwrap()[1].kind,
+            local_changes(&mut db, None).unwrap()[1].kind,
             Some(Kind::RecoveryNeeded)
         );
     }

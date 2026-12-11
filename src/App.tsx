@@ -12,7 +12,9 @@ import { Sync } from "./Sync";
 import { Export } from "./Export";
 import { Backup } from "./Backup";
 import { MarkdownPreview, PreviewBoundary } from "./MarkdownPreview";
-import { localChangeIds, localChangeLabel, type LocalChange } from "./localChanges";
+import { localChangeIds, localChangeLabel } from "./localChanges";
+import { useLocalChanges } from "./useLocalChanges";
+import { ClosePendingEdits, useDesktopClose } from "./useDesktopClose";
 import { oppositeTheme, saveTheme, THEME_KEY, type Theme } from "./theme";
 import { ImportMarkdown } from "./ImportMarkdown";
 import { Recovery } from "./Recovery";
@@ -71,33 +73,30 @@ function App() {
   const [reloadRequired, setReloadRequired] = useState(false);
   const enqueueSave = useMemo(() => createSaveQueue(), []);
   const [notes, setNotes] = useState<Note[]>([]);
-  const { saveNote, failedSaves, saveError, pendingSaves, rememberSavedNote, replaceSavedNotes } = useNoteSaving(setNotes, enqueueSave);
   const [selectedNoteId, setSelectedNoteId] = useState<number | null>(null);
   const [search, setSearch] = useState("");
   const [selectedCategory, updateSelectedCategory] = useState<NoteFilter>({ kind: "all" });
   const [localChangesOnly, setLocalChangesOnly] = useState(false);
-  const [changes, setChanges] = useState<LocalChange[]>([]);
-  const [changesLoading, setChangesLoading] = useState(true);
-  const [changesError, setChangesError] = useState(false);
-  const [changesRetry, setChangesRetry] = useState(0);
+  const {
+    changes, loading: changesLoading, error: changesError, invalidate: invalidateChanges,
+  } = useLocalChanges(localChangesOnly, enqueueSave.whenIdle);
+  const {
+    saveNote, failedSaves, saveError, pendingSaves, rememberSavedNote,
+    replaceSavedNotes: replaceNotes, retryFailedSaves,
+  } = useNoteSaving(setNotes, enqueueSave, id => invalidateChanges([id]));
+  const close = useDesktopClose(enqueueSave.whenIdle, () => failedSaves.current.size, retryFailedSaves);
+  const editingPaused = !close.ready || close.phase !== "idle";
+
+  function replaceSavedNotes(storedNotes: Note[]) {
+    replaceNotes(storedNotes);
+    invalidateChanges();
+  }
+
   function setSelectedCategory(category: NoteFilter) {
     setLocalChangesOnly(false);
     updateSelectedCategory(category);
   }
-  useEffect(() => {
-    let active = true;
-    setChangesLoading(true);
-    if (pendingSaves > 0) return () => { active = false; };
-    // Debounce rapid saves; one native call reads a consistent local snapshot.
-    const timer = window.setTimeout(() => {
-      void invoke<LocalChange[]>("list_local_changes")
-        .then(result => { if (active) { setChanges(result); setChangesError(false); } })
-        .catch(() => { if (active) setChangesError(true); })
-        .finally(() => { if (active) setChangesLoading(false); });
-    }, 150);
-    return () => { active = false; window.clearTimeout(timer); };
-  }, [notes, pendingSaves, changesRetry]);
-  const changedIds = useMemo(() => localChangeIds(changes, failedSaves.current), [changes, saveError, pendingSaves]);
+  const changedIds = useMemo(() => localChangeIds(changes, failedSaves.current.keys()), [changes, saveError, pendingSaves]);
   const [deleteConfirmation, setDeleteConfirmation] = useState<number | null>(null);
   const [pendingLink, setPendingLink] = useState<{
     noteId: number;
@@ -148,7 +147,7 @@ function App() {
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
       if (!(event.metaKey || event.ctrlKey) || event.altKey || event.repeat) return;
-      if (document.querySelector("dialog[open]") || autoSyncBusy) return;
+      if (document.querySelector("dialog[open]") || autoSyncBusy || !close.ready || close.closing.current) return;
       const key = event.key.toLowerCase();
       if (key === "f") {
         event.preventDefault();
@@ -160,7 +159,7 @@ function App() {
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [reloadRequired, trashBusy, autoSyncBusy]);
+  }, [reloadRequired, trashBusy, autoSyncBusy, close.ready]);
 
   async function loadNotes() {
     try {
@@ -185,6 +184,7 @@ function App() {
       const existing = new Set(current.map((note) => note.id));
       return [...storedNotes.filter((note) => !existing.has(note.id)), ...current];
     });
+    invalidateChanges();
     setSelectedNoteId((current) => current ?? storedNotes[0]?.id ?? null);
     setSearch("");
     setSelectedCategory({ kind: "all" });
@@ -202,7 +202,7 @@ function App() {
   const automaticSyncRunning = useRef(false);
   automaticSyncTick.current = () => {
     const focused = document.activeElement;
-    if (automaticSyncRunning.current || pendingSaves || failedSaves.current.size || reloadRequired || trashBusy ||
+    if (!close.ready || close.closing.current || automaticSyncRunning.current || pendingSaves || failedSaves.current.size || reloadRequired || trashBusy ||
         document.hidden || !navigator.onLine || document.querySelector("dialog[open]") ||
         focused?.matches("input, textarea, [contenteditable=true]")) return;
     automaticSyncRunning.current = true;
@@ -333,7 +333,8 @@ function App() {
         const note = await invoke<Note | null>("import_markdown");
         if (!note) return null;
         rememberSavedNote(note);
-      setNotes((current) => [note, ...current.filter((item) => item.id !== note.id)]);
+        invalidateChanges();
+        setNotes((current) => [note, ...current.filter((item) => item.id !== note.id)]);
         setSearch("");
         setSelectedCategory({ kind: "all" });
         setSelectedNoteId(note.id);
@@ -491,7 +492,7 @@ function App() {
     field: "title" | "content" | "category",
     value: string,
   ) {
-    if (automaticSyncRunning.current || !selectedNote || selectedNote.read_only) return;
+    if (!close.ready || close.closing.current || automaticSyncRunning.current || !selectedNote || selectedNote.read_only) return;
 
     if (field === "content") setPendingLink(null);
     void saveNote({ ...selectedNote, [field]: value });
@@ -506,7 +507,7 @@ function App() {
   }
 
   function toggleFavorite() {
-    if (automaticSyncRunning.current || !selectedNote || selectedNote.read_only) return;
+    if (!close.ready || close.closing.current || automaticSyncRunning.current || !selectedNote || selectedNote.read_only) return;
 
     const updatedFavorite = !selectedNote.favorite;
 
@@ -525,12 +526,12 @@ function App() {
   }
 
   async function saveCurrentNote() {
-    if (automaticSyncRunning.current || !selectedNote || selectedNote.read_only) return;
+    if (!close.ready || close.closing.current || automaticSyncRunning.current || !selectedNote || selectedNote.read_only) return;
     await saveNote(selectedNote);
   }
 
   async function createNote() {
-    if (automaticSyncRunning.current) return;
+    if (!close.ready || close.closing.current || automaticSyncRunning.current) return;
     try {
       const newNote = await invoke<Note>("create_note", {
         title: "Untitled Note",
@@ -540,6 +541,7 @@ function App() {
       });
 
       rememberSavedNote(newNote);
+      invalidateChanges([newNote.id]);
       setNotes((currentNotes) => [newNote, ...currentNotes]);
       setSelectedNoteId(newNote.id);
       setPreviewMode(false);
@@ -551,7 +553,7 @@ function App() {
   }
 
   async function deleteNote() {
-    if (automaticSyncRunning.current || !selectedNote || selectedNote.read_only) return;
+    if (!close.ready || close.closing.current || automaticSyncRunning.current || !selectedNote || selectedNote.read_only) return;
     if (deleteConfirmation !== selectedNote.id) return;
     if (trashLocked.current) return;
     trashLocked.current = true;
@@ -569,6 +571,7 @@ function App() {
       );
 
       setNotes((current) => current.filter((note) => note.id !== selectedNote.id));
+      invalidateChanges([selectedNote.id]);
       setSelectedNoteId((current) => current === selectedNote.id
         ? remainingNotes[0]?.id ?? null : current);
       setDeleteConfirmation(null);
@@ -586,6 +589,7 @@ function App() {
       if (failedSaves.current.size > 0 || reloadRequired) throw "Save your changes successfully before restoring a note.";
       const restored = await invoke<Note>("restore_note", { id });
       rememberSavedNote(restored);
+      invalidateChanges([restored.id]);
       setNotes((current) => [restored, ...current.filter((note) => note.id !== id)]);
       setSelectedNoteId(id);
       setSelectedCategory({ kind: "all" });
@@ -609,7 +613,7 @@ function App() {
 
   return (
     <div className="app">
-      <header className="topbar" inert={trashBusy || autoSyncBusy}>
+      <header className="topbar" inert={editingPaused || trashBusy || autoSyncBusy}>
         <div className="topbar-row">
           <div className="brand">
             <div className="brand-mark">R</div>
@@ -670,9 +674,13 @@ function App() {
       {uploadTarget && <Upload id={uploadTarget.id} title={uploadTarget.title} onClose={() => setUploadTarget(null)} onUpload={(createNew) => uploadNote(uploadTarget.id, createNew)} />}
       {reloadRequired && <div role="alert">Local notes could not be reloaded. Editing is paused to protect your notes. <button onClick={() => window.location.reload()}>Reload local notes</button></div>}
 
+      {close.setupFailed && <p role="alert">RustyNotes could not protect unsaved edits during closing. Restart the app to edit notes.</p>}
+      {close.phase !== "idle" && <ClosePendingEdits phase={close.phase} error={close.closeError}
+        count={failedSaves.current.size} onKeepOpen={close.keepOpen} onRetry={close.retry} onDiscard={close.discard} />}
+
       {autoSync && autoSyncMessage && <div className="sync-status" role="status">{autoSyncMessage}</div>}
       {trashError && <p role="alert">{trashError}</p>}
-      <div className="workspace" inert={reloadRequired || trashBusy || autoSyncBusy}>
+      <div className="workspace" inert={editingPaused || reloadRequired || trashBusy || autoSyncBusy}>
         <aside className="sidebar">
           <button
             className="new-note-button"
@@ -711,7 +719,7 @@ function App() {
             </button>
             <button className={`nav-item ${localChangesOnly ? "active" : ""}`} onClick={() => { setLocalChangesOnly(true); setSearch(""); }} title="Local-only notes, local edits, conflicts, and upload-recovery or unknown status. No server requests.">
               <span>↥</span>Local changes
-              <span className="nav-count">{changesLoading ? "…" : changesError ? "?" : notes.filter(note => changedIds.has(note.id)).length}</span>
+              {localChangesOnly && <span className="nav-count">{changesLoading ? "…" : changesError ? "?" : notes.filter(note => changedIds.has(note.id)).length}</span>}
             </button>
           </nav>
 
@@ -754,7 +762,7 @@ function App() {
           {localChangesOnly && <div className="local-changes-help">
             <p>Local notes, unsent edits, and sync issues needing review.</p>
             {saveError && <p role="status">Some edits need to be saved before upload.</p>}
-            {changesError && <p role="alert">Could not update this list. It may be incomplete. <button onClick={() => setChangesRetry(value => value + 1)}>Retry</button></p>}
+            {changesError && <p role="alert">Could not update this list. It may be incomplete. <button onClick={() => invalidateChanges()}>Retry</button></p>}
             {!changesLoading && !changesError && filteredNotes.length === 0 && <p role="status">{search ? "No local changes match this search." : "No local changes or sync issues found in saved local data. This is not a live server check."}</p>}
           </div>}
           <div className="search-box">
