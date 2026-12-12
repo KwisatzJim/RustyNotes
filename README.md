@@ -8,7 +8,7 @@ built with Rust, Tauri, React, TypeScript, and SQLite.
 I got frustrated with existing apps that either didn't fit my use case or had
 features I didn't need or want. So I made my own.
 
-**Status: alpha (0.1.4).** Keep backups of important notes. Automatic sync is
+**Status: alpha (0.1.5).** Keep backups of important notes. Automatic sync is
 opt-in and runs while RustyNotes is open.
 
 ## What works today
@@ -162,7 +162,7 @@ With Python 3 installed, run this from a downloaded or cloned RustyNotes source
 folder, as your normal user (no `sudo`):
 
 ```bash
-python3 scripts/install-linux-launcher.py "$HOME/Applications/RustyNotes_0.1.4_amd64.AppImage"
+python3 scripts/install-linux-launcher.py "$HOME/Applications/RustyNotes_0.1.5_amd64.AppImage"
 ```
 
 Use the path to your own trusted RustyNotes AppImage. The script installs the
